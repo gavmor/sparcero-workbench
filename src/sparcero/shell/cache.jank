@@ -1,0 +1,75 @@
+(ns sparcero.shell.cache
+  (:include "fs_bridge.hpp")
+  (:require [clojure.string :as str]
+            [sparcero.core.result :as r]))
+
+;; Disk EDN cache + ETag persistence + safe EDN file IO.
+;; Uses Cosmopolitan POSIX fs via fs_bridge.hpp and std::filesystem.
+
+(defn read-edn-safe [s]
+  (try
+    (r/ok (binding [*read-eval* false] (read-string s)))
+    (catch cpp/std.exception e
+      (r/err :edn-parse :edn "Failed to parse EDN payload"))))
+
+(defn read-edn-file [path]
+  (try
+    (if (cpp/std.filesystem.exists (cpp/std.filesystem.path. path))
+      (read-edn-safe (slurp path))
+      (r/err :not-found :file (str "File not found: " path)))
+    (catch cpp/std.exception e
+      (r/err :io-error :file (str "Failed to read file: " path)))))
+
+(defn ensure-dir! [dir]
+  (try
+    (cpp/std.filesystem.create_directories (cpp/std.filesystem.path. dir))
+    true
+    (catch cpp/std.exception _ false)))
+
+(defn- parent-dir [path]
+  (when-let [idx (str/last-index-of path "/")]
+    (when (pos? idx)
+      (subs path 0 idx))))
+
+(defn write-edn-file! [path data]
+  (when-let [dir (parent-dir path)]
+    (ensure-dir! dir))
+  (try
+    (spit path (pr-str data))
+    (r/ok path)
+    (catch cpp/std.exception _
+      (r/err :io-error :file (str "Failed to write file: " path)))))
+
+(defn list-edn-files [dir]
+  (let [raw (cpp/fs.list_dir dir)]
+    (if (str/blank? raw)
+      []
+      (vec (filter #(str/ends-with? % ".edn")
+                   (str/split-lines raw))))))
+
+(defn- sanitize-key [s]
+  (apply str (map (fn [ch]
+                    (let [code (int ch)]
+                      (if (or (<= 48 code 57) (<= 65 code 90) (<= 97 code 122) (= ch \-) (= ch \_))
+                        ch
+                        \_)))
+                  s)))
+
+(defn cache-file-path [cache-dir slot req]
+  (let [q-parts (map (fn [[k v]] (str k "=" v))
+                     (sort-by first (dissoc (or (:query req) {}) "api_key")))
+        raw-key (str (if (keyword? slot) (str (namespace slot) "_" (name slot)) slot)
+                     "__" (:url req)
+                     (when (seq q-parts) (str "__" (str/join "_" q-parts))))
+        safe    (sanitize-key raw-key)
+        clipped (if (> (count safe) 120) (subs safe 0 120) safe)]
+    (str (or cache-dir "data/cache") "/" clipped ".edn")))
+
+(defn get-entry [cache-dir slot req]
+  (let [path (cache-file-path cache-dir slot req)]
+    (r/reither (constantly nil) identity (read-edn-file path))))
+
+(defn put-entry! [cache-dir slot req etag data saved-at]
+  (ensure-dir! (or cache-dir "data/cache"))
+  (let [path (cache-file-path cache-dir slot req)]
+    (write-edn-file! path {:etag etag :saved-at saved-at :data data})))

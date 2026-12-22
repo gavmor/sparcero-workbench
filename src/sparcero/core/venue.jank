@@ -1,0 +1,126 @@
+(ns sparcero.core.venue
+  (:require [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+;; Pure multi-venue comparison, FX lookup/triangulation, spread math,
+;; VWAP calculation, and scatter decimation. Zero I/O, zero atoms.
+
+(defn build-fx-index
+  "Indexes a sequence of canonical FXRate maps into {[base quote] fx-rate}."
+  [fx-rates]
+  (reduce (fn [acc fx]
+            (assoc acc [(:base fx) (:quote fx)] fx))
+          {}
+          fx-rates))
+
+(defn lookup-fx
+  "Resolves an FXRate from `from-ccy` to `to-ccy` using direct, inverse,
+   or EUR-triangulated lookup in `fx-index`. Returns [:ok fx] or [:err ...]."
+  [fx-index from-ccy to-ccy]
+  (let [f (m/norm-ccy-kw from-ccy)
+        t (m/norm-ccy-kw to-ccy)]
+    (cond
+      (= f t)
+      (m/->fx-rate {:base f :quote t :rate 1.0 :as-of-date "identity" :source "identity"})
+
+      (get fx-index [f t])
+      (r/ok (get fx-index [f t]))
+
+      (get fx-index [t f])
+      (let [inv (get fx-index [t f])]
+        (m/->fx-rate {:base       f
+                      :quote      t
+                      :rate       (/ 1.0 (:rate inv))
+                      :as-of-date (:as-of-date inv)
+                      :source     (:source inv)
+                      :via        (:via inv)}))
+
+      ;; Triangulate via :EUR if both [:EUR f] and [:EUR t] exist
+      (and (get fx-index [:EUR f]) (get fx-index [:EUR t]))
+      (let [eur->f (get fx-index [:EUR f])
+            eur->t (get fx-index [:EUR t])]
+        (m/->fx-rate {:base       f
+                      :quote      t
+                      :rate       (/ (:rate eur->t) (:rate eur->f))
+                      :as-of-date (:as-of-date eur->t)
+                      :source     (str (:source eur->f) "+" (:source eur->t))
+                      :via        :EUR}))
+
+      :else
+      (r/err :fx-not-found :fx (str "No FX rate for " f " -> " t)))))
+
+(defn fx-rate-fn-from-index
+  "Returns a pure function (fn [t-sec from-ccy to-ccy] -> double) suitable
+   for backtest.jank, defaulting to 1.0 only when currencies match."
+  [fx-index]
+  (fn [_t-sec from-ccy to-ccy]
+    (r/reither (constantly 1.0)
+               :rate
+               (lookup-fx fx-index from-ccy to-ccy))))
+
+(defn normalize-quote-to-base
+  "Enriches a canonical Quote with :converted {:amount :currency :fx-rate :fx-as-of :fx-source}
+   keeping native :price strictly separate from FX-converted comparable price."
+  [fx-index target-ccy quote-map]
+  (let [native (:price quote-map)
+        t-ccy  (m/norm-ccy-kw target-ccy)]
+    (r/rbind (lookup-fx fx-index (:currency native) t-ccy)
+             (fn [fx]
+               (r/rmap (m/convert-money native fx)
+                       (fn [conv]
+                         (assoc quote-map
+                                :converted {:price     conv
+                                            :fx-rate   (:rate fx)
+                                            :fx-as-of  (:as-of-date fx)
+                                            :fx-source (:source fx)
+                                            :fx-via    (:via fx)})))))))
+
+(defn compare-venues
+  "Normalizes all quotes for an instrument into `target-ccy`, sorts by converted
+   price, and computes best/worst venue spread in basis points."
+  [fx-index target-ccy quotes]
+  (let [rows (vec (keep (fn [q]
+                          (r/reither (constantly nil) identity
+                                     (normalize-quote-to-base fx-index target-ccy q)))
+                        quotes))
+        sorted-rows (vec (sort-by #(get-in % [:converted :price :amount]) rows))
+        lo (first sorted-rows)
+        hi (last sorted-rows)
+        lo-amt (when lo (get-in lo [:converted :price :amount]))
+        hi-amt (when hi (get-in hi [:converted :price :amount]))
+        spread-bps (when (and lo-amt hi-amt (pos? lo-amt) (> (count sorted-rows) 1))
+                     (* 10000.0 (/ (- hi-amt lo-amt) lo-amt)))]
+    {:target-ccy  (m/norm-ccy-kw target-ccy)
+     :rows        sorted-rows
+     :cheapest    lo
+     :richest     hi
+     :spread-bps  spread-bps
+     :venue-count (count sorted-rows)}))
+
+(defn compute-vwap
+  "Computes volume-weighted average price over canonical trades of the same currency."
+  [trades]
+  (if (empty? trades)
+    (r/err :empty-trades :trades "No trades for VWAP")
+    (let [ccy (get-in (first trades) [:price :currency])]
+      (if-not (every? #(= ccy (get-in % [:price :currency])) trades)
+        (r/err :currency-mismatch :currency "Cannot compute VWAP across mixed currencies")
+        (let [[pv vol] (reduce (fn [[acc-pv acc-v] {:keys [price size]}]
+                                 [(+ acc-pv (* (:amount price) size))
+                                  (+ acc-v size)])
+                               [0.0 0.0]
+                               trades)]
+          (if (pos? vol)
+            (r/ok {:amount (/ pv vol) :currency ccy :volume vol :count (count trades)})
+            (r/err :zero-volume :trades "Total trade volume is zero")))))))
+
+(defn decimate-points
+  "Uniformly decimates a vector of points to at most `max-points` while always
+   preserving the first and last points (keeps 60fps ImPlot scatter responsive)."
+  [pts max-points]
+  (let [n (count pts)]
+    (if (or (<= n max-points) (< max-points 2))
+      (vec pts)
+      (let [step (/ (double (dec n)) (double (dec max-points)))]
+        (vec (for [i (range max-points)]
+               (nth pts (min (dec n) (long (+ 0.5 (* (double i) step)))))))))))

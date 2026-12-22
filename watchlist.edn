@@ -1,0 +1,9 @@
+{:schema/version 1
+ :base-ccy :EUR
+ :eu-pairs [{:mic :XETR :isin "DE0007164600" :ticker "SAP"}
+            {:mic :XAMS :isin "NL0010273215" :ticker "ASML"}
+            {:mic :XPAR :isin "FR0000120271" :ticker "TTE"}
+            {:mic :XLON :isin "GB0009895292" :ticker "AZN"}]
+ :iex-tickers ["AAPL" "MSFT" "NVDA"]
+ :candles [{:isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:isin "NL0010273215" :mic :XAMS :interval "5m"}]}

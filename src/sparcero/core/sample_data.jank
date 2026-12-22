@@ -1,0 +1,244 @@
+(ns sparcero.core.sample-data
+  (:include "cmath")
+  (:require [sparcero.core.api :as api]
+            [sparcero.core.result :as r]))
+
+;; Realistic raw Sparcero-shaped wire fixtures.
+;; Crucially, EVERY offline sample passes through the EXACT SAME sparcero.core.api
+;; decoders and sparcero.core.model validators as live HTTPS responses, so
+;; switching on SPARCERO_API_TOKEN exercises identical domain invariants.
+
+(def sample-as-of 1797960000.0) ;; 2026-12-22 16:00:00 UTC
+
+(def sample-provenance
+  {:source :sample :as-of sample-as-of :etag nil :delayed? true})
+
+;; Raw ISIN Resolver payloads (same wire shape as mapper.sparcero.com/api/1.0/isin/{ISIN})
+(def raw-instruments
+  {"DE0007164600"
+   {"isin" "DE0007164600"
+    "resolved" {"figi" "BBG000BJ35F4"
+                "composite_figi" "BBG000BJ34N8"
+                "share_class_figi" "BBG001S5V885"
+                "name" "SAP SE"
+                "ticker" "SAP"}
+    "tickers" [{"mic" "XETR" "ticker" "SAP"  "currency" "EUR" "origin" "exchange"}
+               {"mic" "XPAR" "ticker" "SAP"  "currency" "EUR" "origin" "exchange"}
+               {"mic" "XAMS" "ticker" "SAP"  "currency" "EUR" "origin" "cboe"}
+               {"mic" "XLON" "ticker" "0NW4" "currency" "EUR" "origin" "exchange"}
+               {"mic" "BCXE" "ticker" "SAPd" "currency" "EUR" "origin" "cboe"}]}
+
+   "NL0010273215"
+   {"isin" "NL0010273215"
+    "resolved" {"figi" "BBG000B9X0L1"
+                "composite_figi" "BBG000B9WZS7"
+                "share_class_figi" "BBG001S6R3H9"
+                "name" "ASML HOLDING NV"
+                "ticker" "ASML"}
+    "tickers" [{"mic" "XAMS" "ticker" "ASML" "currency" "EUR" "origin" "exchange"}
+               {"mic" "XETR" "ticker" "ASME" "currency" "EUR" "origin" "exchange"}
+               {"mic" "TRQX" "ticker" "ASML" "currency" "EUR" "origin" "exchange"}
+               {"mic" "XLON" "ticker" "0QB8" "currency" "GBX" "origin" "exchange"}]}
+
+   "FR0000120271"
+   {"isin" "FR0000120271"
+    "resolved" {"figi" "BBG000BCR153"
+                "composite_figi" "BBG000BCQZS1"
+                "share_class_figi" "BBG001S5X3Z4"
+                "name" "TOTALENERGIES SE"
+                "ticker" "TTE"}
+    "tickers" [{"mic" "XPAR" "ticker" "TTE"  "currency" "EUR" "origin" "exchange"}
+               {"mic" "XETR" "ticker" "TOTB" "currency" "EUR" "origin" "exchange"}
+               {"mic" "XLON" "ticker" "TTE"  "currency" "GBX" "origin" "exchange"}]}
+
+   "GB0009895292"
+   {"isin" "GB0009895292"
+    "resolved" {"figi" "BBG000B9XJ12"
+                "composite_figi" "BBG000B9XHW9"
+                "share_class_figi" "BBG001S5PQL7"
+                "name" "ASTRAZENECA PLC"
+                "ticker" "AZN"}
+    "tickers" [{"mic" "XLON" "ticker" "AZN"  "currency" "GBX" "origin" "exchange"}
+               {"mic" "BCXE" "ticker" "AZNl" "currency" "GBX" "origin" "cboe"}
+               {"mic" "XSTO" "ticker" "AZN"  "currency" "SEK" "origin" "exchange"}
+               {"mic" "XETR" "ticker" "ZEG"  "currency" "EUR" "origin" "exchange"}]}
+
+   "US0378331005"
+   {"isin" "US0378331005"
+    "resolved" {"figi" "BBG000B9XRY4"
+                "composite_figi" "BBG000B9XRY4"
+                "share_class_figi" "BBG001S5N8V8"
+                "name" "APPLE INC"
+                "ticker" "AAPL"}
+    "tickers" [{"mic" "XETR" "ticker" "APC"  "currency" "EUR" "origin" "exchange"}
+               {"mic" "XMIL" "ticker" "AAPL" "currency" "EUR" "origin" "exchange"}
+               {"mic" "XLON" "ticker" "0R2V" "currency" "USD" "origin" "exchange"}]}})
+
+;; Raw MiFID II /cgi/last-prices-pc/ payload (includes GBX pence on XLON/BCXE to verify normalization!)
+(def raw-mifid-last-prices
+  {"DE0007164600"
+   {"XETR" {"EUR" {"p" 184.42 "t" 1797959100.468202 "pcp" 182.10 "pcpt" 1797873600.0}}
+    "XPAR" {"EUR" {"p" 184.36 "t" 1797959092.114500 "pcp" 182.05 "pcpt" 1797873600.0}}
+    "XAMS" {"EUR" {"p" 184.50 "t" 1797959088.902110 "pcp" 182.10 "pcpt" 1797873600.0}}
+    "BCXE" {"EUR" {"p" 184.40 "t" 1797959099.004120 "pcp" 182.12 "pcpt" 1797873600.0}}}
+
+   "NL0010273215"
+   {"XAMS" {"EUR" {"p" 836.90 "t" 1797959101.003836 "pcp" 824.50 "pcpt" 1797873600.0}}
+    "XETR" {"EUR" {"p" 836.60 "t" 1797959095.219401 "pcp" 824.10 "pcpt" 1797873600.0}}
+    "TRQX" {"EUR" {"p" 837.10 "t" 1797959098.771200 "pcp" 824.50 "pcpt" 1797873600.0}}
+    "XLON" {"GBX" {"p" 72150.0 "t" 1797959080.512000 "pcp" 71080.0 "pcpt" 1797873600.0}}}
+
+   "FR0000120271"
+   {"XPAR" {"EUR" {"p" 58.74  "t" 1797959102.331000 "pcp" 59.10  "pcpt" 1797873600.0}}
+    "XETR" {"EUR" {"p" 58.78  "t" 1797959090.100400 "pcp" 59.12  "pcpt" 1797873600.0}}
+    "XLON" {"GBX" {"p" 5065.0 "t" 1797959075.881000 "pcp" 5098.0 "pcpt" 1797873600.0}}}
+
+   "GB0009895292"
+   {"XLON" {"GBX" {"p" 11840.0 "t" 1797959103.112000 "pcp" 11690.0 "pcpt" 1797873600.0}}
+    "BCXE" {"GBX" {"p" 11844.0 "t" 1797959101.994000 "pcp" 11692.0 "pcpt" 1797873600.0}}
+    "XSTO" {"SEK" {"p" 1582.5  "t" 1797959090.440000 "pcp" 1564.0  "pcpt" 1797873600.0}}
+    "XETR" {"EUR" {"p" 137.40  "t" 1797959094.220000 "pcp" 135.80  "pcpt" 1797873600.0}}}
+
+   "US0378331005"
+   {"XETR" {"EUR" {"p" 281.90 "t" 1797959097.500000 "pcp" 280.10 "pcpt" 1797873600.0}}
+    "XMIL" {"EUR" {"p" 282.05 "t" 1797959089.300000 "pcp" 280.20 "pcpt" 1797873600.0}}
+    "XLON" {"USD" {"p" 327.60 "t" 1797959091.110000 "pcp" 327.76 "pcpt" 1797873600.0}}}})
+
+;; Raw US IEX /midquote/latest payload
+(def raw-iex-midquotes
+  {"as_of" "2026-12-22T15:45:00+00:00"
+   "as_of_ns" 1797959100000000000
+   "delay_seconds" 900
+   "data"
+   {"AAPL" {"mid" 327.44  "bid" 327.37 "ask" 327.51 "session" "regular" "prev_close" 327.76}
+    "MSFT" {"mid" 425.675 "bid" 425.64 "ask" 425.71 "session" "regular" "prev_close" 421.56}
+    "NVDA" {"mid" 148.92  "bid" 148.88 "ask" 148.96 "session" "regular" "prev_close" 145.10}
+    "META" {"mid" 612.30  "bid" 612.10 "ask" 612.50 "session" "regular" "prev_close" 608.80}}})
+
+;; Raw FX Rates /cgi/latest/?base=EUR payload
+(def raw-fx-latest
+  {"base" "EUR"
+   "ratesCount" 7
+   "rates"
+   {"EUR" {"asOfDate" "2026-12-22" "rate" 1.0      "source" "ECB" "via" nil}
+    "USD" {"asOfDate" "2026-12-22" "rate" 1.1622   "source" "ECB" "via" nil}
+    "GBP" {"asOfDate" "2026-12-22" "rate" 0.8620   "source" "ECB" "via" nil}
+    "CHF" {"asOfDate" "2026-12-22" "rate" 0.9385   "source" "ECB" "via" nil}
+    "SEK" {"asOfDate" "2026-12-22" "rate" 11.5180  "source" "ECB" "via" nil}
+    "JPY" {"asOfDate" "2026-12-22" "rate" 181.30   "source" "ECB+IMF" "via" "USD"}
+    "CAD" {"asOfDate" "2026-12-22" "rate" 1.6085   "source" "ECB+BoC" "via" "USD"}}})
+
+(defn- synth-candle-rows
+  "Deterministically synthesizes realistic oscillating OHLCV candle arrays
+   matching MiFID II /cgi/candles/ wire format [t o h l c v n]."
+  [base-px start-t step-sec n-bars seed]
+  (loop [i 0, px (double base-px), acc []]
+    (if (= i n-bars)
+      acc
+      (let [t    (+ (double start-t) (* (double i) (double step-sec)))
+            w1   (cpp/sin (+ (* (double i) 0.22) (double seed)))
+            w2   (cpp/cos (+ (* (double i) 0.07) (* (double seed) 1.7)))
+            chg  (* px (+ (* 0.0045 w1) (* 0.0025 w2)))
+            o    px
+            c    (max 1.0 (+ o chg))
+            wick (* px (+ 0.0018 (* 0.0015 (cpp/fabs w1))))
+            h    (+ (max o c) wick)
+            l    (max 0.5 (- (min o c) (* wick 0.85)))
+            v    (double (long (+ 14000.0 (* 9000.0 (cpp/fabs w1)) (* 4000.0 (inc w2)))))
+            nt   (long (+ 60.0 (* 40.0 (cpp/fabs w1))))]
+        (recur (inc i) c (conj acc [t o h l c v nt]))))))
+
+(defn raw-mifid-candles-payload
+  [isin mic interval]
+  (let [spec (case isin
+               "DE0007164600" {:base 180.50 :ccy "EUR" :seed 1.0}
+               "NL0010273215" {:base 820.00 :ccy "EUR" :seed 2.3}
+               "FR0000120271" {:base 58.20  :ccy "EUR" :seed 3.7}
+               "GB0009895292" {:base (if (= mic :XLON) 11680.0 135.50)
+                               :ccy  (if (= mic :XLON) "GBX" "EUR")
+                               :seed 4.1}
+               {:base 280.0 :ccy "EUR" :seed 5.5})
+        step (case interval
+               "1m"  60.0
+               "5m"  300.0
+               "15m" 900.0
+               "30m" 1800.0
+               "1h"  3600.0
+               86400.0)
+        n    (if (= interval "1d") 120 96)
+        t0   (- sample-as-of (* (double n) step))]
+    {"interval" interval
+     "fields"   ["t" "o" "h" "l" "c" "v" "n"]
+     "series"   [{"operatingVenue" (if (keyword? mic) (name mic) (str mic))
+                  "isin"           isin
+                  "currency"       (:ccy spec)
+                  "candles"        (synth-candle-rows (:base spec) t0 step n (:seed spec))}]}))
+
+(defn raw-mifid-trades-payload
+  "Synthesizes realistic microsecond-timestamped MiFID II trades near the latest candles."
+  [isin mic]
+  (let [payload (raw-mifid-candles-payload isin mic "5m")
+        s0      (first (get payload "series"))
+        ccy     (get s0 "currency")
+        bars    (take-last 18 (get s0 "candles"))]
+    (vec
+     (mapcat
+      (fn [idx [t o h l c _ _]]
+        (let [mid (/ (+ o c) 2.0)]
+          [{"tradeId"         (str "00011365" idx "01")
+            "operatingVenue"  (name mic)
+            "isin"            isin
+            "currency"        ccy
+            "price"           o
+            "volume"          (+ 12 (* 7 (mod idx 5)))
+            "tradingDateTime" (+ t 12.008737)}
+           {"tradeId"         (str "00011365" idx "02")
+            "operatingVenue"  (name mic)
+            "isin"            isin
+            "currency"        ccy
+            "price"           mid
+            "volume"          (+ 25 (* 11 (mod (+ idx 2) 6)))
+            "tradingDateTime" (+ t 145.412901)}
+           {"tradeId"         (str "00011365" idx "03")
+            "operatingVenue"  (name mic)
+            "isin"            isin
+            "currency"        ccy
+            "price"           c
+            "volume"          (+ 8 (* 5 (mod (+ idx 1) 4)))
+            "tradingDateTime" (+ t 289.991204)}]))
+      (range)
+      bars))))
+
+;; ---------- Validated Sample Loaders (always pass through core.api decoders!) ----------
+
+(defn load-sample-instruments []
+  (vec (keep (fn [[_ raw]]
+               (r/reither (constantly nil) identity (api/decode-isin-resolve raw sample-provenance)))
+             raw-instruments)))
+
+(defn load-sample-mifid-quotes []
+  (r/reither (constantly {:valid [] :errors []})
+             identity
+             (api/decode-mifid-last-prices raw-mifid-last-prices sample-provenance)))
+
+(defn load-sample-iex-quotes []
+  (r/reither (constantly {:valid [] :errors []})
+             identity
+             (api/decode-iex-midquotes raw-iex-midquotes sample-provenance)))
+
+(defn load-sample-fx-rates []
+  (r/reither (constantly {:valid [] :errors []})
+             identity
+             (api/decode-fx-latest raw-fx-latest sample-provenance)))
+
+(defn load-sample-candles [isin mic interval]
+  (r/reither (constantly {:valid [] :errors []})
+             identity
+             (api/decode-mifid-candles (raw-mifid-candles-payload isin mic interval)
+                                       sample-provenance)))
+
+(defn load-sample-trades [isin mic]
+  (r/reither (constantly {:valid [] :errors []})
+             identity
+             (api/decode-mifid-trades (raw-mifid-trades-payload isin mic)
+                                      sample-provenance)))

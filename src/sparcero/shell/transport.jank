@@ -1,0 +1,205 @@
+(ns sparcero.shell.transport
+  (:include "net_bridge.hpp")
+  (:include "json_bridge.hpp")
+  (:include "ctime")
+  (:require [clojure.string :as str]
+            [sparcero.core.result :as r]
+            [sparcero.core.transport-sm :as sm]
+            [sparcero.shell.cache :as cache])
+  (:refer-global :rename {net.start            net-start
+                          net.poll             net-poll
+                          net.http_status      net-http-status
+                          net.response_headers net-response-headers
+                          net.response_body    net-response-body
+                          net.error_message    net-error-message
+                          net.cancel           net-cancel
+                          net.release          net-release
+                          net.sleep_ms         net-sleep-ms
+                          json.to_edn          json-to-edn
+                          json.jsonl_to_edn    jsonl-to-edn}))
+
+;; Imperative shell interpreting sparcero.core.transport-sm effects.
+;; Contains ALL net_bridge and json_bridge calls inside private boundary adapters:
+;; - Magic poll integers are translated to keywords immediately.
+;; - Every handle cleanup goes through the `with-net-release` Bracket HOF.
+;; - JSON/JSONL parsing runs ONCE on completion, never per frame.
+
+(defn now-epoch-sec []
+  (double (cpp/std.time cpp/nullptr)))
+
+(defn getenv-str [k]
+  (let [v (cpp/std.getenv k)]
+    (when (not= v cpp/nullptr)
+      (str v))))
+
+(defn with-net-release
+  "Bracket HOF: executes (f handle) and guarantees (net-release handle) in finally."
+  [handle f]
+  (try
+    (f handle)
+    (finally
+      (net-release handle))))
+
+(defn cancel-and-release! [handle]
+  (with-net-release handle #(net-cancel %)))
+
+(defn decode-poll-code [code]
+  (case code
+    0  :pending
+    1  :complete
+    -1 :error
+    -2 :canceled
+    :invalid))
+
+(defn- url-encode-char [ch]
+  (let [c (int ch)]
+    (if (or (<= 48 c 57) (<= 65 c 90) (<= 97 c 122)
+            (= ch \-) (= ch \_) (= ch \.) (= ch \~) (= ch \,) (= ch \:))
+      (str ch)
+      (format "%{:02X}" c))))
+
+(defn- url-encode [s]
+  (apply str (map url-encode-char (str s))))
+
+(defn encode-url
+  "Serializes {:url :query} into a full URL string, applying optional
+   SPARCERO_MOCK_BASE_URL override (for local loopback integration tests)."
+  [{:keys [url query service]}]
+  (let [mock-base (getenv-str "SPARCERO_MOCK_BASE_URL")
+        base-url  (if (and mock-base (not (str/blank? mock-base)))
+                    (let [idx (str/index-of url "/api/1.0")]
+                      (if idx
+                        (str mock-base "/" (name (or service :api)) (subs url idx))
+                        url))
+                    url)
+        q-str     (when (seq query)
+                    (str/join "&" (map (fn [[k v]]
+                                         (str (url-encode k) "=" (url-encode v)))
+                                       (sort-by first query))))]
+    (if (seq q-str)
+      (str base-url "?" q-str)
+      base-url)))
+
+(defn encode-headers [headers-map]
+  (str/join "\n" (map (fn [[k v]] (str k ": " v)) headers-map)))
+
+(defn parse-headers
+  "Parses raw HTTP header lines into a map with lowercased keys and verbatim values."
+  [raw]
+  (if (str/blank? raw)
+    {}
+    (reduce (fn [acc line]
+              (if-let [idx (str/index-of line ":")]
+                (let [k (str/lower-case (str/trim (subs line 0 idx)))
+                      v (str/trim (subs line (inc idx)))]
+                  (if (seq k) (assoc acc k v) acc))
+                acc))
+            {}
+            (str/split-lines raw))))
+
+(defn parse-body [body jsonl?]
+  (let [edn-str (if jsonl? (jsonl-to-edn body) (json-to-edn body))
+        res     (cache/read-edn-safe edn-str)]
+    (if (r/ok? res)
+      (let [inner (second res)]
+        (if (r/ok? inner)
+          (second inner)
+          nil))
+      nil)))
+
+(defn- apply-event! [state-atom event]
+  (let [fx-atom (atom [])]
+    (swap! state-atom
+           (fn [s]
+             (let [[s' fx] (sm/step-transport s event)]
+               (reset! fx-atom fx)
+               s')))
+    @fx-atom))
+
+(declare run-effects!)
+
+(defn- run-effect! [state-atom cache-dir [fx-type payload]]
+  (case fx-type
+    :net/cancel-and-release
+    (cancel-and-release! payload)
+
+    :cache/put
+    (let [{:keys [slot req etag data]} payload]
+      (cache/put-entry! cache-dir slot req etag data (now-epoch-sec)))
+
+    :net/start
+    (let [{:keys [slot req timeout-ms]} payload
+          method (str/upper-case (name (or (:method req) :get)))
+          handle (net-start method
+                            (encode-url req)
+                            (encode-headers (or (:headers req) {}))
+                            (or (:body req) "")
+                            (int (or timeout-ms 15000)))]
+      (run-effects! state-atom cache-dir
+                    (apply-event! state-atom
+                                  [:started {:slot slot :handle handle :req req}])))))
+
+(defn- run-effects! [state-atom cache-dir effects]
+  (doseq [fx effects]
+    (run-effect! state-atom cache-dir fx)))
+
+(defn dispatch!
+  "Dispatches a request for `slot` using `token` (falls back to `sample-fn` when blank)."
+  [state-atom {:keys [slot req token cache-dir] :as opts}]
+  (let [cached (when (and token (not (str/blank? token)))
+                 (cache/get-entry cache-dir slot req))
+        fx     (apply-event! state-atom
+                             [:dispatch (assoc opts
+                                               :token   token
+                                               :cached  cached
+                                               :now-sec (now-epoch-sec))])]
+    (run-effects! state-atom cache-dir fx)))
+
+(defn tick!
+  "Non-blocking per-frame / loop poll of all in-flight handles."
+  [state-atom cache-dir]
+  (let [now (now-epoch-sec)]
+    (doseq [[slot {:keys [handle jsonl?]}] (:in-flight @state-atom)]
+      (let [outcome (decode-poll-code (net-poll handle))]
+        (when (not= outcome :pending)
+          (let [event
+                (with-net-release handle
+                  (fn [h]
+                    (case outcome
+                      :complete
+                      (let [status  (net-http-status h)
+                            headers (parse-headers (net-response-headers h))
+                            body    (if (or (= status 304) (= status 204)) "" (net-response-body h))]
+                        [:poll-result
+                         {:slot        slot
+                          :handle      h
+                          :outcome     :complete
+                          :status      status
+                          :headers     headers
+                          :parsed-body (when-not (or (= status 304) (= status 204))
+                                         (parse-body body jsonl?))
+                          :byte-count  (count body)
+                          :now-sec     now}])
+
+                      :error
+                      [:poll-result {:slot slot :handle h :outcome :error
+                                     :error (net-error-message h)}]
+
+                      [:poll-result {:slot slot :handle h :outcome outcome}])))]
+            (run-effects! state-atom cache-dir
+                          (apply-event! state-atom event))))))))
+
+(defn await-all!
+  "Blocking helper strictly for :console binaries (NEVER call inside draw-frame!).
+   Drives tick! until all in-flight requests settle."
+  [state-atom cache-dir]
+  (loop []
+    (when (seq (:in-flight @state-atom))
+      (tick! state-atom cache-dir)
+      (when (seq (:in-flight @state-atom))
+        (net-sleep-ms 15)
+        (recur)))))
+
+(defn shutdown! [state-atom cache-dir]
+  (run-effects! state-atom cache-dir
+                (apply-event! state-atom [:shutdown])))

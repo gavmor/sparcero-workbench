@@ -1,0 +1,12 @@
+{:app/name "sparcero-workbench"
+ :kit/version "0.4.1"
+ :binaries
+ [{:name "sparcero-cli"
+   :kind :console
+   :entry sparcero.cli
+   :capabilities #{:net/http :data/json}}
+  {:name "sparcero-studio"
+   :kind :gui
+   :entry sparcero.studio
+   :capabilities #{:ui/core :ui/plots :ui/nodes :net/http :data/json}}]
+ :source-paths ["src"]}

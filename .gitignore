@@ -1,0 +1,6 @@
+/target/
+/data/
+/results/
+*.com
+*.com.dbg
+*.aarch64.elf

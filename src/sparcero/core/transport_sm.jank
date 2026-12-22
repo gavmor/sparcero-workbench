@@ -1,0 +1,153 @@
+(ns sparcero.core.transport-sm
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.result :as r]))
+
+;; Pure effect-returning transport state machine + UI projection invariants.
+;; Zero atoms, zero sockets, zero disk I/O — 100% deterministically unit-testable.
+
+(defn initial-state []
+  {:in-flight {}    ;; slot -> {:handle h :req ... :decoder-fn ... :jsonl? ... :cached ...}
+   :pending   {}    ;; slot -> {:req ... :decoder-fn ... :jsonl? ... :cached ... :started-at ...}
+   :slots     {}    ;; slot -> {:status :ready :data ... :mode ... :error ...}
+   :telemetry {:mode :sample :hits-304 0 :bytes-rx 0}})
+
+(defn- cancel-slot-effects [state slot]
+  (if-let [{:keys [handle]} (get-in state [:in-flight slot])]
+    [[[:net/cancel-and-release handle]]
+     (update state :in-flight dissoc slot)]
+    [[] state]))
+
+(defmulti step-transport (fn [_state [event-type _]] event-type))
+
+(defmethod step-transport :dispatch
+  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? cached token now-sec timeout-ms]
+             :or   {timeout-ms 15000}}]]
+  (let [[cancel-fx s1] (cancel-slot-effects state slot)]
+    (if (or (nil? token) (str/blank? token))
+      ;; Offline sample mode: synchronous fallback, zero network effects
+      [(-> s1
+           (update :pending dissoc slot)
+           (assoc-in [:slots slot] {:status :ready
+                                    :data   (when sample-fn (sample-fn))
+                                    :mode   :sample})
+           (assoc-in [:telemetry :mode] :sample))
+       cancel-fx]
+      ;; Live mode: attach ETag if cached and emit :net/start
+      (let [req' (cond-> req
+                   (:etag cached) (assoc-in [:headers "If-None-Match"] (:etag cached)))]
+        [(-> s1
+             (assoc-in [:pending slot] {:req        req'
+                                        :decoder-fn decoder-fn
+                                        :jsonl?     (boolean jsonl?)
+                                        :cached     cached
+                                        :started-at now-sec})
+             (assoc-in [:telemetry :mode] :live))
+         (conj cancel-fx
+               [:net/start {:slot slot :req req' :timeout-ms timeout-ms}])]))))
+
+(defmethod step-transport :started
+  [state [_ {:keys [slot handle req]}]]
+  (let [meta (get-in state [:pending slot])]
+    (if (and meta (= req (:req meta)))
+      [(-> state
+           (update :pending dissoc slot)
+           (assoc-in [:in-flight slot] (assoc meta :handle handle)))
+       []]
+      ;; Superseded before :started arrived -> clean up immediately
+      [state [[:net/cancel-and-release handle]]])))
+
+(defmethod step-transport :poll-result
+  [state [_ {:keys [slot handle outcome status headers parsed-body byte-count error now-sec]}]]
+  (let [entry (get-in state [:in-flight slot])]
+    (if (not= handle (:handle entry))
+      ;; Stale handle -> no-op
+      [state []]
+      (let [s1 (update state :in-flight dissoc slot)]
+        (case outcome
+          :complete
+          (if (= status 304)
+            [(-> s1
+                 (update-in [:telemetry :hits-304] (fnil inc 0))
+                 (assoc-in [:slots slot] {:status :ready
+                                          :data   (get-in entry [:cached :data])
+                                          :mode   :cached}))
+             []]
+            (let [res (api/decode-status {:status status :headers headers}
+                                         parsed-body
+                                         now-sec
+                                         (:decoder-fn entry))]
+              (if (r/ok? res)
+                (let [data (second res)
+                      etag (get headers "etag")]
+                  [(-> s1
+                       (update-in [:telemetry :bytes-rx] (fnil + 0) (or byte-count 0))
+                       (assoc-in [:slots slot] {:status :ready :data data :mode :live}))
+                   (if etag
+                     [[:cache/put {:slot slot :req (:req entry) :etag etag :data data}]]
+                     [])])
+                [(assoc-in s1 [:slots slot :error] (get-in res [1 :msg]))
+                 []])))
+
+          :error
+          [(assoc-in s1 [:slots slot :error] error) []]
+
+          :canceled
+          [s1 []]
+
+          :invalid
+          [(assoc-in s1 [:slots slot :error] "Invalid HTTP handle") []])))))
+
+(defmethod step-transport :shutdown
+  [state _]
+  (let [handles (map :handle (vals (:in-flight state)))]
+    [(-> state
+         (assoc :in-flight {})
+         (assoc :pending {}))
+     (mapv (fn [h] [:net/cancel-and-release h]) handles)]))
+
+;; ---------- Pure UI Projection Invariants (asserted in projection_test.jank) ----------
+
+(defn project-connection-badge
+  "Projects the Top Status Bar badge from token + transport state.
+   Law 1: When token is absent/blank, NEVER projects :live."
+  [token tx-state]
+  (let [has-token? (and (string? token) (not (str/blank? token)))
+        fetching?  (boolean (or (seq (:in-flight tx-state)) (seq (:pending tx-state))))
+        has-err?   (boolean (some :error (vals (:slots tx-state))))
+        modes      (set (keep :mode (vals (:slots tx-state))))]
+    (cond
+      fetching?
+      {:kind :fetching :label "FETCHING..." :urgent? true}
+
+      has-err?
+      {:kind :error :label "NET ERROR" :urgent? true}
+
+      (not has-token?)
+      {:kind :sample :label "OFFLINE SAMPLE" :urgent? false}
+
+      (contains? modes :live)
+      {:kind :live :label "LIVE (15m delayed)" :urgent? false}
+
+      (contains? modes :cached)
+      {:kind :cached :label "CACHED" :urgent? false}
+
+      :else
+      {:kind :ready :label "LIVE READY" :urgent? false})))
+
+(defn project-daily-pct
+  "Law 2: Missing or non-positive pcp yields '—' instead of 0.0% or Inf."
+  [quote-map]
+  (if-let [pct (:daily-pct quote-map)]
+    (format "{:+.2f}%" (double pct))
+    "—"))
+
+(defn project-kpi-strip
+  "Law 3: 0 trades -> Sharpe and Win Rate project 'N/A' instead of NaN."
+  [kpis]
+  [{:label "Return"   :value (format "{:+.2f}%" (double (:total-return-pct kpis)))}
+   {:label "CAGR"     :value (if-let [c (:cagr-pct kpis)] (format "{:+.2f}%" (double c)) "N/A")}
+   {:label "Sharpe"   :value (if-let [s (:sharpe kpis)] (format "{:.2f}" (double s)) "N/A")}
+   {:label "Max DD"   :value (format "-{:.2f}%" (double (:max-drawdown-pct kpis)))}
+   {:label "Win Rate" :value (if-let [w (:win-rate-pct kpis)] (format "{:.1f}%" (double w)) "N/A")}
+   {:label "Trades"   :value (str (:trade-count kpis))}])

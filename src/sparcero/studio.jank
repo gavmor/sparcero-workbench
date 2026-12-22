@@ -1,0 +1,700 @@
+(ns sparcero.studio
+  (:include "plot_bridge.hpp")
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.transport-sm :as sm]
+            [sparcero.core.venue :as venue]
+            [sparcero.shell.cache :as cache]
+            [sparcero.shell.transport :as tx])
+  (:refer-global :rename {ui.set_palette            set-palette!
+                          ui.viewport_width         viewport-w
+                          ui.viewport_height        viewport-h
+                          ui.begin_root             begin-root
+                          ui.end_root               end-root
+                          ui.begin_pane             begin-pane
+                          ui.end_pane               end-pane
+                          ui.begin_child_plain      begin-child-plain
+                          ui.begin_child_bordered   begin-child-bordered
+                          ui.end_child              end-child
+                          ui.begin_tab_bar          begin-tab-bar
+                          ui.end_tab_bar            end-tab-bar
+                          ui.begin_tab_item         begin-tab-item
+                          ui.end_tab_item           end-tab-item
+                          ui.begin_table_ex         begin-table-ex
+                          ui.begin_table_plain      begin-table-plain
+                          ui.table_setup_column     table-setup-col
+                          ui.table_headers_row      table-headers-row
+                          ui.table_next_row         table-next-row
+                          ui.table_next_column      table-next-col
+                          ui.end_table              end-table
+                          ui.text                   text
+                          ui.text_colored           text-colored
+                          ui.text_wrapped           text-wrapped
+                          ui.text_width             text-width
+                          ui.push_font_bold         push-font-bold
+                          ui.pop_font               pop-font
+                          ui.badge                  badge
+                          ui.button                 button
+                          ui.button_width           button-width
+                          ui.button_colored         button-colored
+                          ui.checkbox               checkbox
+                          ui.slider_double          slider-double
+                          ui.input_text             input-text
+                          ui.combo_search           combo-search
+                          ui.same_line              same-line
+                          ui.same_line_at           same-line-at
+                          ui.set_next_item_width    set-next-item-width
+                          ui.separator              separator
+                          ui.separator_text         separator-text
+                          ui.dummy                  dummy
+                          ui.content_avail_x        content-avail-x
+                          ui.content_avail_y        content-avail-y
+                          ui.begin_plot_axes        begin-plot-axes
+                          ui.end_plot               end-plot
+                          ui.named_series_clear     named-series-clear!
+                          ui.named_series_push      named-series-push!
+                          ui.plot_named_line        plot-named-line
+                          ui.plot_named_bars        plot-named-bars
+                          ui.plot_named_scatter     plot-named-scatter
+                          ui.ohlc_clear             ohlc-clear!
+                          ui.ohlc_push              ohlc-push!
+                          ui.plot_ohlc_candles      plot-ohlc-candles
+                          ui.nodes_begin            nodes-begin
+                          ui.nodes_end              nodes-end
+                          ui.node_begin             node-begin
+                          ui.node_end               node-end
+                          ui.node_input             node-input
+                          ui.node_output            node-output
+                          ui.node_link              node-link
+                          ui.node_title_color       node-title-color
+                          ui.node_title_color_pop   node-title-color-pop}))
+
+;; Sparcero Market Data Workbench — ImGui + ImPlot + toggleable imnodes Studio.
+;; Strictly follows cljn-cosmo v0.4.1 / ADR-011 / Dear ImGui 1.91.5 rules:
+;; - Non-blocking per-frame net polling via transport/tick! (never blocks 60fps).
+;; - Conditional EndTabBar / EndTabItem only when Begin* returns true.
+;; - Memoized backtesting above draw-frame! (recomputes only on param/data change).
+;; - Subdued informational status pills; accent/warning reserved for FETCHING/ERROR.
+;; - Optional :ui/nodes pipeline view tucked behind an explicit toggle.
+
+(def cache-dir "data/cache")
+
+(def instrument-options
+  "DE0007164600 (SAP),NL0010273215 (ASML),FR0000120271 (TTE),GB0009895292 (AZN),US0378331005 (AAPL)")
+
+(def ccy-options "EUR,USD,GBP,CHF,SEK")
+(def interval-options "1m,5m,15m,30m,1h,1d")
+(def strategy-options "sma-crossover,ema-crossover,vwap-reversion,buy-and-hold,expr")
+
+(def initial-studio-state
+  {:initialized?     false
+   :dark?            false
+   :active-tab       :explorer ;; :explorer | :charts | :backtest
+   :token            ""
+   :show-token-box?  false
+   :search-query     ""
+   :selected-inst    "DE0007164600 (SAP)"
+   :selected-mic     "XETR"
+   :base-ccy         "EUR"
+   :interval         "5m"
+   ;; Chart overlays
+   :show-candles?    true
+   :show-sma?        true
+   :show-vwap?       true
+   :show-trades?     true
+   :log-x?           false
+   ;; Backtest params
+   :strategy         "sma-crossover"
+   :fast-win         6.0
+   :slow-win         18.0
+   :z-band           0.006
+   :fee-bps          5.0
+   :slippage-bps     2.0
+   :initial-capital  10000.0
+   :fx-hedged?       false
+   :show-pipeline?   false
+   ;; Memoized backtest cache + plot upload tracking
+   :bt-cache-key     nil
+   :bt-result        nil
+   :saved-files      []
+   :status-msg       ""
+   ;; Pure transport state machine state
+   :tx               (sm/initial-state)})
+
+(def app-state (atom initial-studio-state))
+
+(defn- selected-isin [st]
+  (let [s (:selected-inst st)]
+    (or (first (str/split s #" ")) "DE0007164600")))
+
+(defn- apply-theme! [dark?]
+  (if dark?
+    ;; Ibad Night dark cockpit palette
+    (set-palette! true
+                  0.09 0.10 0.12
+                  0.13 0.15 0.18
+                  0.85 0.58 0.20
+                  0.92 0.91 0.88)
+    ;; Parchment light cockpit palette (default)
+    (set-palette! false
+                  0.95 0.94 0.91
+                  0.98 0.97 0.95
+                  0.16 0.42 0.68
+                  0.14 0.15 0.18)))
+
+(defn- dispatch-all-data! []
+  (let [st     @app-state
+        token  (:token st)
+        isin   (selected-isin st)
+        mic    (keyword (:selected-mic st))
+        intv   (:interval st)
+        tx-atm (atom (:tx st))]
+    (tx/dispatch! tx-atm
+                  {:slot       :fx
+                   :req        (api/req-fx-latest {:base :EUR :token token})
+                   :decoder-fn api/decode-fx-latest
+                   :sample-fn  sample/load-sample-fx-rates
+                   :token      token
+                   :cache-dir  cache-dir})
+    (tx/dispatch! tx-atm
+                  {:slot       :mifid-quotes
+                   :req        (api/req-mifid-last-prices {:isins [isin] :token token})
+                   :decoder-fn api/decode-mifid-last-prices
+                   :sample-fn  sample/load-sample-mifid-quotes
+                   :token      token
+                   :cache-dir  cache-dir})
+    (tx/dispatch! tx-atm
+                  {:slot       :iex-quotes
+                   :req        (api/req-iex-midquote {:tickers ["AAPL" "MSFT" "NVDA" "META"] :token token})
+                   :decoder-fn api/decode-iex-midquotes
+                   :sample-fn  sample/load-sample-iex-quotes
+                   :token      token
+                   :cache-dir  cache-dir})
+    (tx/dispatch! tx-atm
+                  {:slot       :candles
+                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :token token})
+                   :decoder-fn api/decode-mifid-candles
+                   :sample-fn  #(sample/load-sample-candles isin mic intv)
+                   :token      token
+                   :cache-dir  cache-dir})
+    (tx/dispatch! tx-atm
+                  {:slot       :trades
+                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval "1m" :token token})
+                   :decoder-fn api/decode-mifid-trades
+                   :sample-fn  #(sample/load-sample-trades isin mic)
+                   :token      token
+                   :cache-dir  cache-dir})
+    (swap! app-state assoc :tx @tx-atm)))
+
+(defn- tick-transport! []
+  (let [tx-atm (atom (:tx @app-state))]
+    (when (seq (:in-flight @tx-atm))
+      (tx/tick! tx-atm cache-dir)
+      (swap! app-state assoc :tx @tx-atm))))
+
+(defn- ensure-initialized! []
+  (when-not (:initialized? @app-state)
+    (let [env-tok (or (tx/getenv-str "SPARCERO_API_TOKEN") "")
+          files   (cache/list-edn-files "results")]
+      (apply-theme! false)
+      (swap! app-state assoc
+             :initialized? true
+             :token env-tok
+             :saved-files files)
+      (dispatch-all-data!))))
+
+;; ---------- Pure data extractors from state ----------
+
+(defn- current-fx-index [st]
+  (venue/build-fx-index (or (get-in st [:tx :slots :fx :data :valid]) [])))
+
+(defn- current-candles [st]
+  (or (get-in st [:tx :slots :candles :data :valid]) []))
+
+(defn- current-trades [st]
+  (or (get-in st [:tx :slots :trades :data :valid]) []))
+
+;; ---------- Memoized backtest (runs ONLY when params or candle data change) ----------
+
+(defn- ensure-backtest! []
+  (let [st      @app-state
+        candles (current-candles st)
+        key-vec [(:strategy st) (long (:fast-win st)) (long (:slow-win st))
+                 (:z-band st) (:fee-bps st) (:slippage-bps st)
+                 (:initial-capital st) (:base-ccy st) (:fx-hedged? st)
+                 (count candles) (:t-sec (first candles)) (:c (last candles))]]
+    (when (and (seq candles) (not= key-vec (:bt-cache-key st)))
+      (let [fx-idx (current-fx-index st)
+            strat  (keyword (:strategy st))
+            params (cond-> {:initial-capital (:initial-capital st)
+                            :base-ccy        (keyword (:base-ccy st))
+                            :fee-bps         (:fee-bps st)
+                            :slippage-bps    (:slippage-bps st)
+                            :fx-hedged?      (:fx-hedged? st)
+                            :strategy        strat
+                            :fast-win        (long (:fast-win st))
+                            :slow-win        (long (:slow-win st))
+                            :z-band          (:z-band st)}
+                     (= strat :expr)
+                     (assoc :buy  [:lt :c [:mul :vwap 0.995]]
+                            :sell [:gt :c [:mul :vwap 1.005]]))
+            res    (bt/run-backtest params candles (venue/fx-rate-fn-from-index fx-idx))]
+        (swap! app-state assoc
+               :bt-cache-key key-vec
+               :bt-result    (r/reither (constantly nil) identity res))))))
+
+;; ---------- Top Status Bar ----------
+
+(defn- render-top-bar! [st]
+  (let [badge-info (sm/project-connection-badge (:token st) (:tx st))
+        tel        (get-in st [:tx :telemetry])
+        dark?      (:dark? st)]
+    (push-font-bold)
+    (text "SPARCERO WORKBENCH")
+    (pop-font)
+    (same-line)
+    (dummy 8.0 1.0)
+    (same-line)
+    ;; Quiet subdued status pill unless urgent (FETCHING or ERROR)
+    (if (:urgent? badge-info)
+      (badge 0.80 0.25 0.18 (:label badge-info))
+      (if dark?
+        (badge 0.24 0.28 0.34 (:label badge-info))
+        (badge 0.82 0.84 0.87 (:label badge-info))))
+    (same-line)
+    (text-colored 0.45 0.48 0.52
+                  (str "  304 hits: " (:hits-304 tel)
+                       "  RX: " (:bytes-rx tel) " B"))
+    (same-line)
+    (dummy 12.0 1.0)
+    (same-line)
+    (when (button "Refresh")
+      (dispatch-all-data!))
+    (same-line)
+    (when (button (if (:show-token-box? st) "Hide Token" "API Token"))
+      (swap! app-state update :show-token-box? not))
+    (same-line)
+    (when (button (if dark? "Light" "Dark"))
+      (let [next-dark (not dark?)]
+        (apply-theme! next-dark)
+        (swap! app-state assoc :dark? next-dark)))
+    (when (:show-token-box? st)
+      (set-next-item-width 320.0)
+      (let [tok' (input-text "SPARCERO_API_TOKEN (in-memory only)" (:token st))]
+        (when (not= tok' (:token st))
+          (swap! app-state assoc :token tok')))
+      (same-line)
+      (when (button "Apply & Fetch")
+        (dispatch-all-data!)))
+    (separator)))
+
+;; ---------- Tab 1: Multi-Venue & ISIN Explorer ----------
+
+(defn- render-explorer-tab! [st]
+  (let [insts     (sample/load-sample-instruments)
+        q-str     (str/upper-case (str/trim (:search-query st)))
+        cur-isin  (selected-isin st)
+        cur-inst  (or (first (filter #(= cur-isin (:isin %)) insts)) (first insts))
+        fx-idx    (current-fx-index st)
+        base-ccy  (keyword (:base-ccy st))
+        mq-slot   (get-in st [:tx :slots :mifid-quotes])
+        iq-slot   (get-in st [:tx :slots :iex-quotes])
+        all-mq    (or (get-in mq-slot [:data :valid]) [])
+        filtered  (if (seq q-str)
+                    (filter #(or (str/includes? (str/upper-case (or (:isin %) "")) q-str)
+                                 (str/includes? (str/upper-case (name (:mic %))) q-str))
+                            all-mq)
+                    (filter #(= cur-isin (:isin %)) all-mq))
+        cmp       (venue/compare-venues fx-idx base-ccy filtered)
+        iex-qs    (or (get-in iq-slot [:data :valid]) [])]
+
+    ;; Controls row
+    (set-next-item-width 230.0)
+    (let [inst' (combo-search "Instrument" (:selected-inst st) instrument-options)]
+      (when (not= inst' (:selected-inst st))
+        (let [new-isin (first (str/split inst' #" "))
+              def-mic  (case new-isin
+                         "NL0010273215" "XAMS"
+                         "FR0000120271" "XPAR"
+                         "GB0009895292" "XLON"
+                         "XETR")]
+          (swap! app-state assoc :selected-inst inst' :selected-mic def-mic)
+          (dispatch-all-data!))))
+    (same-line)
+    (set-next-item-width 95.0)
+    (let [ccy' (combo-search "Base CCY" (:base-ccy st) ccy-options)]
+      (when (not= ccy' (:base-ccy st))
+        (swap! app-state assoc :base-ccy ccy')))
+    (same-line)
+    (set-next-item-width 200.0)
+    (let [sq' (input-text "Filter ISIN/MIC" (:search-query st))]
+      (when (not= sq' (:search-query st))
+        (swap! app-state assoc :search-query sq')))
+
+    ;; Instrument identity strip
+    (separator-text (str (:name cur-inst) "  —  ISIN " (:isin cur-inst)
+                         "  |  FIGI " (or (:figi cur-inst) "—")
+                         (when-let [sp (:spread-bps cmp)]
+                           (format "  |  Cross-Venue Spread: {:.1f} bps" (double sp)))))
+
+    ;; Split layout: EU/UK MiFID II table (left 64%) + US IEX Quotes (right 35%)
+    (let [avail-w (content-avail-x)
+          avail-h (max 220.0 (- (content-avail-y) 8.0))
+          left-w  (* avail-w 0.64)]
+      (try
+        (begin-child-plain "eu-venues-pane" left-w avail-h false)
+        (push-font-bold)
+        (text "EU & UK MiFID II Venues (15m delayed)")
+        (pop-font)
+        (when (begin-table-ex "mifid-table" 7 (- avail-h 28.0))
+          (table-setup-col "MIC" 62.0)
+          (table-setup-col "ISIN" 122.0)
+          (table-setup-col "Native" 110.0)
+          (table-setup-col "Daily %" 76.0)
+          (table-setup-col (str "In " (:base-ccy st)) 95.0)
+          (table-setup-col "FX Date / Src" 120.0)
+          (table-setup-col "Provenance" 0.0)
+          (table-headers-row)
+          (doseq [q (:rows cmp)]
+            (let [nat  (:price q)
+                  conv (:converted q)
+                  pct  (:daily-pct q)]
+              (table-next-row)
+              (table-next-col) (text (name (:mic q)))
+              (table-next-col) (text (or (:isin q) "—"))
+              (table-next-col) (text (str (format "{:.2f} {}" (double (:amount nat)) (name (:currency nat)))
+                                          (when (= :GBX (:raw-currency nat)) "*")))
+              (table-next-col) (if (nil? pct)
+                                 (text "—")
+                                 (if (>= pct 0.0)
+                                   (text-colored 0.12 0.56 0.28 (sm/project-daily-pct q))
+                                   (text-colored 0.78 0.18 0.18 (sm/project-daily-pct q))))
+              (table-next-col) (text (format "{:.2f} {}" (double (get-in conv [:price :amount])) (:base-ccy st)))
+              (table-next-col) (text (str (:fx-as-of conv) " " (:fx-source conv)))
+              (table-next-col) (text (str (name (or (get-in q [:provenance :source]) :sample))
+                                          "  t=" (long (:t-sec q))))))
+          (end-table))
+        (finally (end-child)))
+
+      (same-line)
+      (try
+        (begin-child-plain "us-iex-pane" 0.0 avail-h false)
+        (push-font-bold)
+        (text "US Equities (IEX 15m delayed)")
+        (pop-font)
+        (when (begin-table-ex "iex-table" 5 (- avail-h 28.0))
+          (table-setup-col "Ticker" 60.0)
+          (table-setup-col "Mid" 72.0)
+          (table-setup-col "Bid / Ask" 110.0)
+          (table-setup-col "Daily %" 70.0)
+          (table-setup-col "Sess" 0.0)
+          (table-headers-row)
+          (doseq [q iex-qs]
+            (let [pct (:daily-pct q)]
+              (table-next-row)
+              (table-next-col) (text (:symbol q))
+              (table-next-col) (text (format "{:.2f}" (double (get-in q [:price :amount]))))
+              (table-next-col) (text (if (and (:bid q) (:ask q))
+                                       (format "{:.2f} / {:.2f}"
+                                               (double (get-in q [:bid :amount]))
+                                               (double (get-in q [:ask :amount])))
+                                       "—"))
+              (table-next-col) (if (nil? pct)
+                                 (text "—")
+                                 (if (>= pct 0.0)
+                                   (text-colored 0.12 0.56 0.28 (sm/project-daily-pct q))
+                                   (text-colored 0.78 0.18 0.18 (sm/project-daily-pct q))))
+              (table-next-col) (text (name (:session q)))))
+          (end-table))
+        (finally (end-child))))))
+
+;; ---------- Tab 2: Trade & Candle Charts (ImPlot) ----------
+
+(defn- render-charts-tab! [st]
+  (let [candles  (current-candles st)
+        trades   (current-trades st)
+        vwap-res (venue/compute-vwap trades)
+        enriched (when (seq candles)
+                   (into [] (bt/indicator-xf {:fast-win (long (:fast-win st))
+                                              :slow-win (long (:slow-win st))})
+                         candles))
+        dec-trades (venue/decimate-points trades 250)]
+
+    ;; Chart toolbar
+    (set-next-item-width 100.0)
+    (let [intv' (combo-search "Interval" (:interval st) interval-options)]
+      (when (not= intv' (:interval st))
+        (swap! app-state assoc :interval intv')
+        (dispatch-all-data!)))
+    (same-line)
+    (let [c? (checkbox "Candles" (:show-candles? st))]
+      (when (not= c? (:show-candles? st)) (swap! app-state assoc :show-candles? c?)))
+    (same-line)
+    (let [s? (checkbox "SMA" (:show-sma? st))]
+      (when (not= s? (:show-sma? st)) (swap! app-state assoc :show-sma? s?)))
+    (same-line)
+    (let [v? (checkbox "VWAP" (:show-vwap? st))]
+      (when (not= v? (:show-vwap? st)) (swap! app-state assoc :show-vwap? v?)))
+    (same-line)
+    (let [t? (checkbox "Trade Tape" (:show-trades? st))]
+      (when (not= t? (:show-trades? st)) (swap! app-state assoc :show-trades? t?)))
+    (same-line)
+    (let [l? (checkbox "Log-X" (:log-x? st))]
+      (when (not= l? (:log-x? st)) (swap! app-state assoc :log-x? l?)))
+    (same-line)
+    (text-colored 0.45 0.48 0.52
+                  (str "  Bars: " (count candles)
+                       "  Prints: " (count trades)
+                       (r/reither (constantly "")
+                                  #(format "  Tape VWAP: {:.2f} {}" (double (:amount %)) (name (:currency %)))
+                                  vwap-res)))
+
+    ;; Push series into ImPlot bridge
+    (ohlc-clear! "price")
+    (named-series-clear! "close")
+    (named-series-clear! "sma-fast")
+    (named-series-clear! "sma-slow")
+    (named-series-clear! "vwap")
+    (named-series-clear! "vol")
+    (named-series-clear! "tape")
+
+    (doseq [b enriched]
+      (let [t (:t-sec b)]
+        (ohlc-push! "price" t (:o b) (:h b) (:l b) (:c b))
+        (named-series-push! "close" t (:c b))
+        (named-series-push! "vol" t (:v b))
+        (when-let [sf (:sma-fast b)] (named-series-push! "sma-fast" t sf))
+        (when-let [ss (:sma-slow b)] (named-series-push! "sma-slow" t ss))
+        (when-let [vw (:vwap b)]     (named-series-push! "vwap" t vw))))
+    (doseq [tr dec-trades]
+      (named-series-push! "tape" (:t-sec tr) (get-in tr [:price :amount])))
+
+    (let [avail-h (max 300.0 (- (content-avail-y) 8.0))
+          price-h (* avail-h 0.62)
+          vol-h   (* avail-h 0.34)
+          bar-w   (if (> (count candles) 1)
+                    (* 0.65 (- (:t-sec (second candles)) (:t-sec (first candles))))
+                    60.0)]
+      ;; Primary price chart
+      (when (begin-plot-axes (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) ")")
+                             -1.0 price-h "UTC Time" "Price" (not (:log-x? st)) (:log-x? st))
+        (if (:show-candles? st)
+          (plot-ohlc-candles "price" "OHLC" 0.35
+                             0.16 0.64 0.36 1.0
+                             0.80 0.24 0.24 1.0)
+          (plot-named-line "close" "Close" 0.16 0.42 0.68 2.0))
+        (when (:show-sma? st)
+          (plot-named-line "sma-fast" "SMA Fast" 0.90 0.55 0.12 1.6)
+          (plot-named-line "sma-slow" "SMA Slow" 0.52 0.32 0.78 1.6))
+        (when (:show-vwap? st)
+          (plot-named-line "vwap" "VWAP" 0.12 0.62 0.62 1.8))
+        (when (and (:show-trades? st) (seq dec-trades))
+          (plot-named-scatter "tape" "MiFID Trades" 3.2 0.92 0.68 0.10 0.85))
+        (end-plot))
+
+      ;; Secondary volume histogram
+      (when (begin-plot-axes "Volume" -1.0 vol-h "UTC Time" "Shares" (not (:log-x? st)) (:log-x? st))
+        (plot-named-bars "vol" "Volume" bar-w 0.28 0.52 0.76 0.65)
+        (end-plot)))))
+
+;; ---------- Tab 3: Backtesting & Simulation Workbench ----------
+
+(defn- render-kpi-strip! [kpis]
+  (let [items (sm/project-kpi-strip kpis)]
+    (when (begin-table-plain "kpi-strip" (count items))
+      (table-next-row)
+      (doseq [{:keys [label value]} items]
+        (table-next-col)
+        (text-colored 0.45 0.48 0.52 label)
+        (push-font-bold)
+        (text value)
+        (pop-font))
+      (end-table))))
+
+(defn- render-pipeline-graph! [st]
+  (nodes-begin)
+  (node-title-color 0.20 0.44 0.68)
+  (node-begin 1 "1. Data Source" 20.0 20.0)
+  (text (str (:selected-mic st) " " (:interval st)))
+  (node-output 11 "candles")
+  (node-end)
+  (node-title-color-pop)
+
+  (node-title-color 0.24 0.54 0.42)
+  (node-begin 2 "2. FX Normalizer" 210.0 20.0)
+  (node-input 21 "in")
+  (text (str "Base: " (:base-ccy st) (if (:fx-hedged? st) " (Hedged)" " (Spot)")))
+  (node-output 22 "norm")
+  (node-end)
+  (node-title-color-pop)
+
+  (node-title-color 0.72 0.46 0.14)
+  (node-begin 3 "3. Signal Gen" 415.0 20.0)
+  (node-input 31 "bars")
+  (text (:strategy st))
+  (node-output 32 "sig")
+  (node-end)
+  (node-title-color-pop)
+
+  (node-title-color 0.56 0.30 0.66)
+  (node-begin 4 "4. Execution" 600.0 20.0)
+  (node-input 41 "sig")
+  (text (format "fee {:.0f}bps" (double (:fee-bps st))))
+  (node-output 42 "fills")
+  (node-end)
+  (node-title-color-pop)
+
+  (node-title-color 0.22 0.48 0.32)
+  (node-begin 5 "5. KPIs" 775.0 20.0)
+  (node-input 51 "fills")
+  (text (str "Trades: " (or (get-in st [:bt-result :kpis :trade-count]) 0)))
+  (node-end)
+  (node-title-color-pop)
+
+  (node-link 101 11 21)
+  (node-link 102 22 31)
+  (node-link 103 32 41)
+  (node-link 104 42 51)
+  (nodes-end))
+
+(defn- render-backtest-tab! [st]
+  (ensure-backtest!)
+  (let [st     @app-state
+        bt-res (:bt-result st)
+        avail-w (content-avail-x)
+        avail-h (max 300.0 (- (content-avail-y) 8.0))
+        left-w  270.0]
+
+    ;; Left sidebar: strategy parameters + EDN persistence
+    (try
+      (begin-child-bordered "bt-controls" left-w avail-h true)
+      (separator-text "Strategy")
+      (set-next-item-width -1.0)
+      (let [s' (combo-search "##strat" (:strategy st) strategy-options)]
+        (when (not= s' (:strategy st)) (swap! app-state assoc :strategy s')))
+
+      (let [fw (slider-double "Fast Win" (:fast-win st) 2.0 30.0)
+            sw (slider-double "Slow Win" (:slow-win st) 5.0 60.0)
+            zb (slider-double "VWAP Band" (:z-band st) 0.001 0.03)
+            fb (slider-double "Fee (bps)" (:fee-bps st) 0.0 50.0)
+            sb (slider-double "Slip (bps)" (:slippage-bps st) 0.0 30.0)
+            cp (slider-double "Capital" (:initial-capital st) 1000.0 100000.0)
+            hd (checkbox "FX Hedged" (:fx-hedged? st))
+            pg (checkbox "Show Pipeline Graph" (:show-pipeline? st))]
+        (when (or (not= fw (:fast-win st)) (not= sw (:slow-win st))
+                  (not= zb (:z-band st)) (not= fb (:fee-bps st))
+                  (not= sb (:slippage-bps st)) (not= cp (:initial-capital st))
+                  (not= hd (:fx-hedged? st)) (not= pg (:show-pipeline? st)))
+          (swap! app-state assoc
+                 :fast-win fw :slow-win sw :z-band zb
+                 :fee-bps fb :slippage-bps sb :initial-capital cp
+                 :fx-hedged? hd :show-pipeline? pg)))
+
+      (separator-text "Artifacts (.edn)")
+      (when (button-width "Save Result EDN" -1.0)
+        (when bt-res
+          (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
+            (cache/write-edn-file! path
+                                   {:schema/version 1
+                                    :kpis           (:kpis bt-res)
+                                    :trades         (:trades bt-res)
+                                    :curves         {:equity (:equity-curve bt-res)
+                                                     :drawdown (:drawdown-curve bt-res)}})
+            (swap! app-state assoc
+                   :status-msg (str "Saved " path)
+                   :saved-files (cache/list-edn-files "results")))))
+      (when (seq (:status-msg st))
+        (text-wrapped 0.20 0.56 0.30 (:status-msg st)))
+      (finally (end-child)))
+
+    (same-line)
+
+    ;; Right workspace: KPI Strip + Equity/Drawdown plots + Trade Ledger (+ optional imnodes)
+    (try
+      (begin-child-plain "bt-workspace" 0.0 avail-h true)
+      (if-not bt-res
+        (text "Waiting for candle data...")
+        (do
+          (render-kpi-strip! (:kpis bt-res))
+          (separator)
+
+          (when (:show-pipeline? st)
+            (try
+              (begin-child-bordered "pipeline-pane" 0.0 165.0 false)
+              (render-pipeline-graph! st)
+              (finally (end-child))))
+
+          (named-series-clear! "equity")
+          (named-series-clear! "dd")
+          (doseq [{:keys [t-sec v]} (:equity-curve bt-res)]
+            (named-series-push! "equity" t-sec v))
+          (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
+            (named-series-push! "dd" t-sec v))
+
+          (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 210.0 "UTC Time" (:base-ccy st) true false)
+            (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
+            (end-plot))
+
+          (when (begin-plot-axes "Drawdown (%)" -1.0 120.0 "UTC Time" "%" true false)
+            (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
+            (end-plot))
+
+          (separator-text (str "Simulated Trade Ledger (" (count (:trades bt-res)) " fills)"))
+          (when (begin-table-ex "trade-ledger" 6 160.0)
+            (table-setup-col "Time" 105.0)
+            (table-setup-col "Side" 54.0)
+            (table-setup-col "Qty" 82.0)
+            (table-setup-col "Fill Px" 86.0)
+            (table-setup-col "FX" 68.0)
+            (table-setup-col "Realized PnL" 0.0)
+            (table-headers-row)
+            (doseq [tr (:trades bt-res)]
+              (table-next-row)
+              (table-next-col) (text (str (long (:t-sec tr))))
+              (table-next-col) (if (= :buy (:side tr))
+                                 (text-colored 0.14 0.56 0.30 "BUY")
+                                 (text-colored 0.78 0.20 0.20 "SELL"))
+              (table-next-col) (text (format "{:.3f}" (double (:qty tr))))
+              (table-next-col) (text (format "{:.2f}" (double (:price tr))))
+              (table-next-col) (text (format "{:.4f}" (double (:fx tr))))
+              (table-next-col) (if-let [pnl (:pnl tr)]
+                                 (if (>= pnl 0.0)
+                                   (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
+                                   (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
+                                 (text "—")))
+            (end-table))))
+      (finally (end-child)))))
+
+;; ---------- Sokol Frame Callback ----------
+
+(defn draw-frame! []
+  (ensure-initialized!)
+  (tick-transport!)
+  (let [st @app-state]
+    (when (begin-root "Sparcero Market Data Workbench")
+      (render-top-bar! st)
+      (when (begin-tab-bar "main-tabs")
+        (let [cur (:active-tab st)]
+          (when (begin-tab-item "Explorer" (= cur :explorer))
+            (when (not= cur :explorer) (swap! app-state assoc :active-tab :explorer))
+            (end-tab-item))
+          (when (begin-tab-item "Charts" (= cur :charts))
+            (when (not= cur :charts) (swap! app-state assoc :active-tab :charts))
+            (end-tab-item))
+          (when (begin-tab-item "Backtest" (= cur :backtest))
+            (when (not= cur :backtest) (swap! app-state assoc :active-tab :backtest))
+            (end-tab-item)))
+        (end-tab-bar))
+      (let [st' @app-state]
+        (case (:active-tab st')
+          :explorer (render-explorer-tab! st')
+          :charts   (render-charts-tab! st')
+          :backtest (render-backtest-tab! st'))))
+    (end-root)))
+
+(defn -main [& _args]
+  (println "sparcero.studio loaded; GUI entry is cpp/gui_main.cpp"))

@@ -1,0 +1,25 @@
+{:schema/version 1
+ :hypothesis/id  "sap-vwap-reversion-q4"
+ :hypothesis/note "Test whether 5m VWAP mean reversion on SAP (XETR) achieves positive Sharpe net of 5bps fees + 2bps slippage."
+
+ :universe
+ {:instrument {:isin "DE0007164600" :mic :XETR :ticker "SAP"}
+  :interval   "5m"
+  :range      {:from "2026-12-01" :to "2026-12-22"}
+  :data-mode  :sample}
+
+ :execution
+ {:initial-capital 10000.0
+  :base-ccy        :EUR
+  :fee-bps         5.0
+  :slippage-bps    2.0
+  :position-pct    1.0
+  :fx-hedged?      false}
+
+ :strategy
+ {:name   :vwap-reversion
+  :params {:z-band 0.005}}
+
+ :acceptance
+ {:min-trades       2
+  :max-drawdown-pct 15.0}}

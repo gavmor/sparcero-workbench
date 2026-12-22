@@ -1,0 +1,347 @@
+(ns sparcero.core.api
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+;; Pure Anti-Corruption Layer for all four free Sparcero APIs.
+;; Verified wire contracts:
+;;   MiFID II: https://mifid.sparcero.com/api/1.0  (trailing / on /cgi/.../, bearer or api_key)
+;;   US IEX:   https://iex.sparcero.com/api/1.0    (api_key query param ONLY)
+;;   FX Rates: https://fx.sparcero.com/api/1.0     (api_key query param ONLY)
+;;   Mapper:   https://mapper.sparcero.com/api/1.0 (bearer or api_key)
+;;
+;; All JSON objects arrive from json_bridge with string keys (lossless for
+;; date keys like "2026-12-15", ISINs, and dotted tickers like "BRK.B").
+
+(def endpoints
+  {:mifid  {:base-url "https://mifid.sparcero.com/api/1.0"
+            :auth     :bearer-or-query}
+   :iex    {:base-url "https://iex.sparcero.com/api/1.0"
+            :auth     :query-only}
+   :fx     {:base-url "https://fx.sparcero.com/api/1.0"
+            :auth     :query-only}
+   :mapper {:base-url "https://mapper.sparcero.com/api/1.0"
+            :auth     :bearer-or-query}})
+
+(defn build-request
+  "Purely constructs {:method :service :url :query :headers :body}.
+   Never reads env vars; `token` and `etag` are passed explicitly."
+  [service path {:keys [token etag query method body]
+                 :or   {query {} method :get body ""}}]
+  (let [{:keys [base-url auth]} (get endpoints service)
+        use-bearer? (and (string? token) (seq token) (= auth :bearer-or-query))
+        use-query?  (and (string? token) (seq token) (= auth :query-only))
+        headers     (cond-> {"Accept"          "application/json"
+                             "Accept-Encoding" "gzip"}
+                      use-bearer? (assoc "Authorization" (str "Bearer " token))
+                      (and (string? etag) (seq etag)) (assoc "If-None-Match" etag)
+                      (and (= method :post) (seq body)) (assoc "Content-Type" "application/json"))
+        final-query (cond-> query
+                      use-query? (assoc "api_key" token))]
+    {:method  method
+     :service service
+     :url     (str base-url path)
+     :query   final-query
+     :headers headers
+     :body    body}))
+
+(defn make-endpoint
+  "Higher-order factory: returns pure request builder [params] -> request-map."
+  [service path-fn query-fn]
+  (fn [params]
+    (build-request service
+                   (if (string? path-fn) path-fn (path-fn params))
+                   (assoc (select-keys params [:token :etag :method :body])
+                          :query (query-fn params)))))
+
+;; ---------- Declarative Endpoint Builders ----------
+
+(defn- format-pairs [pairs]
+  (str/join "," (map (fn [{:keys [mic isin]}]
+                       (str (if (keyword? mic) (name mic) mic) ":" isin))
+                     pairs)))
+
+(def req-mifid-last-prices
+  (make-endpoint :mifid "/cgi/last-prices-pc/"
+                 (fn [{:keys [pairs isins]}]
+                   (cond-> {}
+                     (seq pairs) (assoc "pairs" (format-pairs pairs))
+                     (seq isins) (assoc "isins" (str/join "," isins))))))
+
+(def req-mifid-candles
+  (make-endpoint :mifid "/cgi/candles/"
+                 (fn [{:keys [isin mic pairs interval from to range fields extended?]}]
+                   (cond-> {"interval" (or interval "5m")}
+                     isin      (assoc "isin" isin)
+                     mic       (assoc "operatingVenue" (if (keyword? mic) (name mic) mic))
+                     (seq pairs) (assoc "pairs" (format-pairs pairs))
+                     from      (assoc "from" from)
+                     to        (assoc "to" to)
+                     range     (assoc "range" range)
+                     fields    (assoc "fields" fields)
+                     extended? (assoc "extended" "1")))))
+
+(def req-mifid-eod
+  (make-endpoint :mifid "/cgi/eod/"
+                 (fn [{:keys [isin mic from to]}]
+                   (cond-> {"isin"           isin
+                            "operatingVenue" (if (keyword? mic) (name mic) mic)}
+                     from (assoc "from" from)
+                     to   (assoc "to" to)))))
+
+(def req-iex-midquote
+  (make-endpoint :iex "/midquote/latest"
+                 (fn [{:keys [tickers]}]
+                   {"tickers" (if (string? tickers) tickers (str/join "," tickers))})))
+
+(def req-iex-candles
+  (make-endpoint :iex
+                 (fn [{:keys [ticker]}] (str "/midquote/candles/" ticker))
+                 (fn [{:keys [interval range from to]}]
+                   (cond-> {}
+                     interval (assoc "interval" interval)
+                     range    (assoc "range" range)
+                     from     (assoc "from" from)
+                     to       (assoc "to" to)))))
+
+(def req-iex-ohlcv-jsonl
+  (make-endpoint :iex
+                 (fn [{:keys [ticker]}] (str "/files/ticker/ohclv/" ticker ".jsonl"))
+                 (fn [{:keys [from to]}]
+                   (cond-> {"prices" "decimal"}
+                     from (assoc "from" from)
+                     to   (assoc "to" to)))))
+
+(def req-fx-latest
+  (make-endpoint :fx "/cgi/latest/"
+                 (fn [{:keys [base]}]
+                   {"base" (if (keyword? base) (name base) (or base "EUR"))})))
+
+(def req-fx-timeseries
+  (make-endpoint :fx "/cgi/timeseries/"
+                 (fn [{:keys [from to start end fields]}]
+                   (cond-> {"from" (if (keyword? from) (name from) from)
+                            "to"   (if (keyword? to) (name to) to)}
+                     start  (assoc "start" start)
+                     end    (assoc "end" end)
+                     fields (assoc "fields" fields)))))
+
+(def req-isin-resolve
+  (make-endpoint :mapper
+                 (fn [{:keys [isin]}] (str "/isin/" isin))
+                 (fn [{:keys [mic include]}]
+                   (cond-> {}
+                     mic     (assoc "mic" (if (keyword? mic) (name mic) mic))
+                     include (assoc "include" include)))))
+
+(def req-ticker-resolve
+  (make-endpoint :mapper
+                 (fn [{:keys [ticker]}] (str "/ticker/" ticker))
+                 (fn [{:keys [mic]}]
+                   (cond-> {}
+                     mic (assoc "mic" (if (keyword? mic) (name mic) mic))))))
+
+(def req-isin-search
+  (make-endpoint :mapper "/search"
+                 (fn [{:keys [name]}]
+                   {"name" name})))
+
+;; ---------- Pure Batch Partition & Response Decoders ----------
+
+(defn decode-batch
+  "Applies row->res to every row, partitioning into {:valid [...] :errors [...]}."
+  [row->res rows]
+  (reduce (fn [acc raw]
+            (r/reither #(update acc :errors conj %)
+                       #(update acc :valid conj %)
+                       (row->res raw)))
+          {:valid [] :errors []}
+          rows))
+
+(defn extract-provenance [headers now-sec source]
+  {:source   (or source :live)
+   :as-of    (double now-sec)
+   :etag     (get headers "etag")
+   :delayed? true})
+
+(defn decode-status
+  "Handles 304 Not Modified and HTTP errors before running domain decoders."
+  [{:keys [status headers]} body-edn now-sec decoder-fn]
+  (cond
+    (= status 304)
+    (r/ok {:status :not-modified :etag (get headers "etag")})
+
+    (<= 200 status 299)
+    (let [prov (extract-provenance headers now-sec :live)]
+      (decoder-fn body-edn prov))
+
+    (= status 429)
+    (r/err :rate-limited :http "Sparcero API rate limit exceeded (429)")
+
+    :else
+    (r/err :http-error :http (str "HTTP " status))))
+
+;; Helper: supports both string keys (from yyjson) and keyword keys (in EDN tests)
+(defn- g [m k]
+  (let [v (get m k)]
+    (if (some? v) v (get m (keyword k)))))
+
+;; 1. MiFID II /cgi/last-prices-pc/
+;; Wire shape: {"DE0007164600": {"XETR": {"EUR": {"p": 179.74, "t": 1797442221.468202, "pcp": 183.58}}}}
+(defn decode-mifid-last-prices
+  [body-edn prov]
+  (if-not (map? body-edn)
+    (r/err :invalid-payload :mifid "Expected map keyed by ISIN")
+    (let [flat-rows
+          (for [[isin venues] body-edn
+                :when (map? venues)
+                [mic ccys] venues
+                :when (map? ccys)
+                [ccy rec] ccys
+                :when (map? rec)]
+            {:isin     (name isin)
+             :mic      (name mic)
+             :currency (name ccy)
+             :p        (g rec "p")
+             :t        (g rec "t")
+             :pcp      (g rec "pcp")})]
+      (r/ok (decode-batch
+             (fn [row]
+               (m/->quote {:symbol     (:isin row)
+                           :isin       (:isin row)
+                           :mic        (keyword (:mic row))
+                           :price-amt  (:p row)
+                           :currency   (keyword (:currency row))
+                           :pcp-amt    (:pcp row)
+                           :t-sec      (:t row)
+                           :provenance prov}))
+             flat-rows)))))
+
+;; 2. MiFID II /cgi/candles/
+;; Wire shape: {"interval":"5m", "fields":["t","o","h","l","c","v","n"],
+;;              "series":[{"operatingVenue":"XETR","isin":"...","currency":"EUR","candles":[[t,o,h,l,c,v,n],...]}]}
+(defn decode-mifid-candles
+  [body-edn _prov]
+  (let [series (g body-edn "series")]
+    (if-not (sequential? series)
+      (r/err :invalid-payload :mifid "Expected :series vector in MiFID candles response")
+      (let [rows (for [s series
+                       :let [mic (keyword (str (g s "operatingVenue")))
+                             ccy (keyword (str (g s "currency")))]
+                       c   (or (g s "candles") [])
+                       :when (and (vector? c) (>= (count c) 6))]
+                   {:t-sec    (nth c 0)
+                    :o        (nth c 1)
+                    :h        (nth c 2)
+                    :l        (nth c 3)
+                    :c        (nth c 4)
+                    :v        (nth c 5)
+                    :n        (nth c 6 nil)
+                    :currency ccy
+                    :mic      mic})]
+        (r/ok (decode-batch m/->candle rows))))))
+
+;; 3. MiFID II intraday trade prints (JSON array or JSONL rows)
+;; Wire shape: [{"tradeId":"...","operatingVenue":"XAMS","volume":9,"price":836.8,"currency":"EUR","isin":"...","tradingDateTime":1760425260.008737}]
+(defn decode-mifid-trades
+  [rows _prov]
+  (if-not (sequential? rows)
+    (r/err :invalid-payload :mifid "Expected sequence of trade prints")
+    (r/ok (decode-batch
+           (fn [raw]
+             (m/->trade {:t-sec     (g raw "tradingDateTime")
+                         :price-amt (g raw "price")
+                         :currency  (g raw "currency")
+                         :size      (g raw "volume")
+                         :mic       (or (g raw "operatingVenue") (g raw "venue"))
+                         :isin      (g raw "isin")
+                         :trade-id  (g raw "tradeId")}))
+           rows))))
+
+;; 4. US IEX /midquote/latest
+;; Wire shape: {"data": {"AAPL": {"mid": 327.44, "bid": 327.37, "ask": 327.51, "session": "regular", "prev_close": 327.76}}, "as_of_ns": ...}
+(defn decode-iex-midquotes
+  [body-edn prov]
+  (let [data (g body-edn "data")
+        as-of-ns (g body-edn "as_of_ns")
+        t-sec (if (number? as-of-ns) (/ (double as-of-ns) 1e9) (:as-of prov))]
+    (if-not (map? data)
+      (r/err :invalid-payload :iex "Expected :data map in IEX midquote response")
+      (r/ok (decode-batch
+             (fn [[sym rec]]
+               (m/->quote {:symbol     (name sym)
+                           :isin       nil
+                           :mic        :IEX
+                           :price-amt  (g rec "mid")
+                           :currency   :USD
+                           :bid-amt    (g rec "bid")
+                           :ask-amt    (g rec "ask")
+                           :pcp-amt    (g rec "prev_close")
+                           :session    (keyword (or (g rec "session") "regular"))
+                           :t-sec      t-sec
+                           :provenance prov}))
+             data)))))
+
+;; 5. US IEX /files/ticker/ohclv/{TICKER}.jsonl?prices=decimal
+;; Wire shape: [{"date":"2026-12-14","open":339.725,"high":...,"low":...,"close":...,"volume":...,"last_timestamp":1797281999844285315}]
+(defn decode-iex-jsonl
+  [rows _prov]
+  (if-not (sequential? rows)
+    (r/err :invalid-payload :iex "Expected sequence of JSONL candle maps")
+    (r/ok (decode-batch
+           (fn [row]
+             (let [ts-ns (g row "last_timestamp")
+                   t-sec (if (number? ts-ns)
+                           (/ (double ts-ns) 1e9)
+                           (g row "t"))]
+               (m/->candle {:t-sec    t-sec
+                            :o        (g row "open")
+                            :h        (g row "high")
+                            :l        (g row "low")
+                            :c        (g row "close")
+                            :v        (g row "volume")
+                            :currency :USD
+                            :mic      :IEX})))
+           rows))))
+
+;; 6. FX Rates /cgi/latest/?base=EUR
+;; Wire shape: {"base":"EUR","rates":{"USD":{"asOfDate":"2026-12-16","rate":1.1622,"source":"ECB","via":null}}}
+(defn decode-fx-latest
+  [body-edn _prov]
+  (let [base  (g body-edn "base")
+        rates (g body-edn "rates")]
+    (if-not (and base (map? rates))
+      (r/err :invalid-payload :fx "Expected base + rates map in FX response")
+      (let [base-kw (keyword (name base))
+            rows    (for [[q rec] rates
+                          :when (and (map? rec)
+                                     (contains? m/valid-currencies (keyword (name q))))]
+                      {:base       base-kw
+                       :quote      (keyword (name q))
+                       :rate       (g rec "rate")
+                       :as-of-date (g rec "asOfDate")
+                       :source     (g rec "source")
+                       :via        (g rec "via")})]
+        (r/ok (decode-batch m/->fx-rate rows))))))
+
+;; 7. ISIN Mapper /isin/{ISIN}
+;; Wire shape: {"isin":"US0378331005","resolved":{"figi":"...","name":"APPLE INC","ticker":"AAPL"},
+;;              "tickers":[{"mic":"XETR","ticker":"APC","currency":"EUR",...}]}
+(defn decode-isin-resolve
+  [body-edn _prov]
+  (let [isin     (g body-edn "isin")
+        resolved (or (g body-edn "resolved") {})
+        tickers  (or (g body-edn "tickers") [])
+        listings (vec (for [t tickers
+                            :when (and (map? t) (g t "mic") (g t "currency"))]
+                        {:mic      (keyword (str (g t "mic")))
+                         :ticker   (str (or (g t "ticker") ""))
+                         :currency (keyword (str (g t "currency")))
+                         :origin   (g t "origin")}))]
+    (m/->instrument {:isin             isin
+                     :figi             (g resolved "figi")
+                     :composite-figi   (g resolved "composite_figi")
+                     :share-class-figi (g resolved "share_class_figi")
+                     :name             (g resolved "name")
+                     :ticker           (g resolved "ticker")
+                     :listings         listings})))

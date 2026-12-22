@@ -1,0 +1,297 @@
+(ns sparcero.core.backtest
+  (:include "cmath")
+  (:require [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+;; Pure deterministic backtesting engine shared by sparcero-cli and sparcero-studio.
+;; Uses single-pass indicator transducers fused into step-bar via `transduce`,
+;; zero JVM interop (pure C++ cmath + pure Clojure ring buffer), and nil-safe KPIs.
+
+(defn validate-params
+  [{:keys [initial-capital base-ccy fee-bps slippage-bps strategy] :as params} candles]
+  (let [ccy (m/norm-ccy-kw base-ccy)]
+    (cond
+      (empty? candles)
+      (r/err :empty-series :candles "Cannot backtest an empty candle series")
+
+      (not (and (m/finite-num? initial-capital) (pos? (double initial-capital))))
+      (r/err :invalid-capital :initial-capital "Initial capital must be > 0")
+
+      (not (contains? m/valid-currencies ccy))
+      (r/err :unknown-currency :base-ccy (str "Unsupported base currency: " base-ccy))
+
+      (or (neg? (double (or fee-bps 0.0)))
+          (neg? (double (or slippage-bps 0.0))))
+      (r/err :invalid-cost :costs "Fee and slippage bps must be >= 0")
+
+      (not (keyword? strategy))
+      (r/err :invalid-strategy :strategy "Strategy keyword is required")
+
+      :else
+      (r/ok (merge {:fee-bps 0.0
+                    :slippage-bps 0.0
+                    :position-pct 1.0
+                    :fx-hedged? false
+                    :fast-win 10
+                    :slow-win 30
+                    :z-band 0.01}
+                   (assoc params :base-ccy ccy))))))
+
+;; ---------- Single-Pass Indicator Transducers (zero JVM PersistentQueue) ----------
+
+(defn- running-sma-xf
+  "Transducer attaching `out-key` as the rolling `window`-bar SMA of :c.
+   Uses a pure Clojure ring vector + head index (portable to ClojureNative)."
+  [window out-key]
+  (let [w (max 1 (long window))]
+    (fn [rf]
+      (let [buf  (volatile! [])
+            idx  (volatile! 0)
+            sum  (volatile! 0.0)]
+        (fn
+          ([] (rf))
+          ([acc] (rf acc))
+          ([acc bar]
+           (let [c  (double (:c bar))
+                 b  @buf
+                 n  (count b)]
+             (if (< n w)
+               (let [b1 (conj b c)
+                     s1 (+ @sum c)]
+                 (vreset! buf b1)
+                 (vreset! sum s1)
+                 (rf acc (assoc bar out-key (when (= (count b1) w)
+                                              (/ s1 (double w))))))
+               (let [pos @idx
+                     old (nth b pos)
+                     s1  (+ (- @sum old) c)]
+                 (vreset! buf (assoc b pos c))
+                 (vreset! idx (mod (inc pos) w))
+                 (vreset! sum s1)
+                 (rf acc (assoc bar out-key (/ s1 (double w)))))))))))))
+
+(defn- running-ema-xf
+  "Transducer attaching `out-key` as the `window`-bar EMA of :c."
+  [window out-key]
+  (let [w (max 1 (long window))
+        k (/ 2.0 (inc (double w)))]
+    (fn [rf]
+      (let [prev (volatile! nil)]
+        (fn
+          ([] (rf))
+          ([acc] (rf acc))
+          ([acc bar]
+           (let [c   (double (:c bar))
+                 p   @prev
+                 ema (if (some? p)
+                       (+ (* c k) (* p (- 1.0 k)))
+                       c)]
+             (vreset! prev ema)
+             (rf acc (assoc bar out-key ema)))))))))
+
+(defn- running-vwap-xf
+  "Transducer attaching :vwap from cumulative (typical-price * volume) / volume."
+  []
+  (fn [rf]
+    (let [cum-pv (volatile! 0.0)
+          cum-v  (volatile! 0.0)]
+      (fn
+        ([] (rf))
+        ([acc] (rf acc))
+        ([acc {:keys [h l c v] :as bar}]
+         (let [tp  (/ (+ (double h) (double l) (double c)) 3.0)
+               vol (double v)
+               pv' (+ @cum-pv (* tp vol))
+               v'  (+ @cum-v vol)]
+           (vreset! cum-pv pv')
+           (vreset! cum-v v')
+           (rf acc (assoc bar :vwap (when (pos? v') (/ pv' v'))))))))))
+
+(defn indicator-xf [{:keys [fast-win slow-win] :or {fast-win 10 slow-win 30}}]
+  (comp (running-sma-xf fast-win :sma-fast)
+        (running-sma-xf slow-win :sma-slow)
+        (running-ema-xf fast-win :ema-fast)
+        (running-ema-xf slow-win :ema-slow)
+        (running-vwap-xf)))
+
+;; ---------- Bounded Declarative Rule AST Evaluator (zero eval) ----------
+
+(defn eval-expr
+  "Evaluates a bounded EDN rule AST over an enriched bar map.
+   Operators: :and :or :not :gt :lt :gte :lte :add :sub :mul :div."
+  [expr bar]
+  (cond
+    (number? expr)  (double expr)
+    (keyword? expr) (get bar expr)
+    (vector? expr)
+    (let [[op & args] expr]
+      (case op
+        :and (boolean (every? #(true? (boolean (eval-expr % bar))) args))
+        :or  (boolean (some   #(true? (boolean (eval-expr % bar))) args))
+        :not (not (boolean (eval-expr (first args) bar)))
+        :gt  (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (boolean (and (number? a) (number? b) (> (double a) (double b)))))
+        :lt  (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (boolean (and (number? a) (number? b) (< (double a) (double b)))))
+        :gte (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (boolean (and (number? a) (number? b) (>= (double a) (double b)))))
+        :lte (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (boolean (and (number? a) (number? b) (<= (double a) (double b)))))
+        :add (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (when (and (number? a) (number? b)) (+ (double a) (double b))))
+        :sub (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (when (and (number? a) (number? b)) (- (double a) (double b))))
+        :mul (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (when (and (number? a) (number? b)) (* (double a) (double b))))
+        :div (let [a (eval-expr (first args) bar) b (eval-expr (second args) bar)]
+               (when (and (number? a) (number? b) (not (zero? (double b))))
+                 (/ (double a) (double b))))
+        false))
+    :else false))
+
+;; ---------- Strategy Registry ----------
+
+(def strategies
+  {:sma-crossover
+   (fn [_ {:keys [sma-fast sma-slow]} {:keys [shares]}]
+     (cond
+       (or (nil? sma-fast) (nil? sma-slow)) :hold
+       (and (> sma-fast sma-slow) (zero? shares)) :buy
+       (and (< sma-fast sma-slow) (pos? shares))  :sell
+       :else :hold))
+
+   :ema-crossover
+   (fn [_ {:keys [ema-fast ema-slow]} {:keys [shares]}]
+     (cond
+       (or (nil? ema-fast) (nil? ema-slow)) :hold
+       (and (> ema-fast ema-slow) (zero? shares)) :buy
+       (and (< ema-fast ema-slow) (pos? shares))  :sell
+       :else :hold))
+
+   :vwap-reversion
+   (fn [{:keys [z-band] :or {z-band 0.01}} {:keys [c vwap]} {:keys [shares]}]
+     (cond
+       (nil? vwap) :hold
+       (and (< c (* vwap (- 1.0 (double z-band)))) (zero? shares)) :buy
+       (and (> c vwap) (pos? shares))                              :sell
+       :else :hold))
+
+   :buy-and-hold
+   (fn [_ _ {:keys [shares]}]
+     (if (zero? shares) :buy :hold))
+
+   :expr
+   (fn [{:keys [buy sell]} bar {:keys [shares]}]
+     (cond
+       (and (zero? shares) buy (eval-expr buy bar))  :buy
+       (and (pos? shares)  sell (eval-expr sell bar)) :sell
+       :else :hold))})
+
+;; ---------- Execution Fold ----------
+
+(defn- apply-bps [price bps side]
+  (let [frac (/ (double bps) 10000.0)]
+    (if (= side :buy)
+      (* (double price) (+ 1.0 frac))
+      (* (double price) (- 1.0 frac)))))
+
+(defn- step-bar
+  [signal-fn {:keys [base-ccy fee-bps slippage-bps position-pct fx-hedged?] :as params} fx-rate-fn]
+  (fn [{:keys [cash shares entry-cost entry-fx peak-eq prev-eq] :as st}
+       {:keys [t-sec c currency] :as bar}]
+    (let [spot-fx (if (= currency base-ccy) 1.0 (double (fx-rate-fn t-sec currency base-ccy)))
+          exec-fx (if (and fx-hedged? entry-fx) entry-fx spot-fx)
+          sig     (signal-fn params bar st)
+          [cash1 shares1 cost1 fx1 trade]
+          (case sig
+            :buy
+            (let [budget   (* cash (double position-pct))
+                  fill-px  (apply-bps c slippage-bps :buy)
+                  fee-mult (+ 1.0 (/ (double fee-bps) 10000.0))
+                  denom    (* fill-px spot-fx fee-mult)
+                  qty      (if (pos? denom) (/ budget denom) 0.0)
+                  spent    (* qty denom)]
+              [(- cash spent) qty spent spot-fx
+               {:t-sec t-sec :side :buy :qty qty :price fill-px :fx spot-fx :pnl nil}])
+
+            :sell
+            (let [fill-px  (apply-bps c slippage-bps :sell)
+                  fee-mult (- 1.0 (/ (double fee-bps) 10000.0))
+                  proceeds (* shares fill-px exec-fx fee-mult)
+                  pnl      (- proceeds (or entry-cost 0.0))]
+              [(+ cash proceeds) 0.0 nil nil
+               {:t-sec t-sec :side :sell :qty shares :price fill-px :fx exec-fx :pnl pnl}])
+
+            [cash shares entry-cost entry-fx nil])
+
+          mtm-eq  (+ cash1 (* shares1 (double c) (if fx-hedged? (or fx1 spot-fx) spot-fx)))
+          peak1   (max peak-eq mtm-eq)
+          dd      (if (pos? peak1) (/ (- peak1 mtm-eq) peak1) 0.0)
+          bar-ret (when (and prev-eq (pos? prev-eq))
+                    (/ (- mtm-eq prev-eq) prev-eq))]
+      (cond-> (assoc st
+                     :cash cash1
+                     :shares shares1
+                     :entry-cost cost1
+                     :entry-fx fx1
+                     :peak-eq peak1
+                     :prev-eq mtm-eq
+                     :max-dd (max (:max-dd st) dd))
+        true    (update :equity-curve conj {:t-sec t-sec :v mtm-eq})
+        true    (update :drawdown-curve conj {:t-sec t-sec :v (* -100.0 dd)})
+        bar-ret (update :returns conj bar-ret)
+        trade   (update :trades conj trade)))))
+
+;; ---------- nil-Safe KPIs & Entrypoint ----------
+
+(defn- compute-kpis [initial-cap {:keys [equity-curve max-dd returns trades]}]
+  (let [final-eq (:v (last equity-curve))
+        tot-ret  (/ (- final-eq initial-cap) initial-cap)
+        n-ret    (count returns)
+        mean-ret (when (pos? n-ret) (/ (reduce + 0.0 returns) (double n-ret)))
+        std-ret  (when (> n-ret 1)
+                   (let [ss (reduce (fn [a x]
+                                      (let [d (- x mean-ret)]
+                                        (+ a (* d d))))
+                                    0.0
+                                    returns)]
+                     (cpp/sqrt (/ ss (double (dec n-ret))))))
+        sharpe   (when (and std-ret (pos? std-ret) (pos? (count trades)))
+                   (* (cpp/sqrt 252.0) (/ mean-ret std-ret)))
+        closed   (filter #(some? (:pnl %)) trades)
+        n-closed (count closed)
+        wins     (count (filter #(pos? (:pnl %)) closed))
+        win-rate (when (pos? n-closed) (* 100.0 (/ (double wins) (double n-closed))))
+        t0       (:t-sec (first equity-curve))
+        t1       (:t-sec (last equity-curve))
+        years    (/ (- t1 t0) (* 365.25 86400.0))
+        cagr     (when (and (> years 0.002) (pos? final-eq))
+                   (- (cpp/pow (/ final-eq initial-cap) (/ 1.0 years)) 1.0))]
+    {:total-return-pct (* 100.0 tot-ret)
+     :cagr-pct         (when (and cagr (m/finite-num? cagr)) (* 100.0 cagr))
+     :sharpe           (when (and sharpe (m/finite-num? sharpe)) sharpe)
+     :max-drawdown-pct (* 100.0 max-dd)
+     :win-rate-pct     win-rate
+     :trade-count      (count trades)}))
+
+(defn run-backtest
+  "Pure entry point: validates params, fuses indicator transducers + execution
+   in one pass via transduce, returns [:ok {:kpis ... :equity-curve ... :drawdown-curve ... :trades ...}]."
+  [params candles fx-rate-fn]
+  (r/rbind (validate-params params candles)
+           (fn [p]
+             (if-let [sig-fn (get strategies (:strategy p))]
+               (let [cap  (double (:initial-capital p))
+                     init {:cash cap :shares 0.0 :entry-cost nil :entry-fx nil
+                           :peak-eq cap :prev-eq cap :max-dd 0.0
+                           :equity-curve [] :drawdown-curve [] :returns [] :trades []}
+                     res  (transduce (indicator-xf p)
+                                     (completing (step-bar sig-fn p fx-rate-fn))
+                                     init
+                                     candles)]
+                 (r/ok {:kpis           (compute-kpis cap res)
+                        :equity-curve   (:equity-curve res)
+                        :drawdown-curve (:drawdown-curve res)
+                        :trades         (:trades res)}))
+               (r/err :unknown-strategy :strategy
+                      (str "Unknown strategy: " (:strategy p)))))))

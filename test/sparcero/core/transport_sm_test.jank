@@ -1,0 +1,114 @@
+(ns sparcero.core.transport-sm-test
+  (:require [sparcero.core.api :as api]
+            [sparcero.core.result :as r]
+            [sparcero.core.transport-sm :as sm]))
+
+(defn- run-events [init-state events]
+  (reduce (fn [{:keys [state effects]} ev]
+            (let [[s' fx] (sm/step-transport state ev)]
+              {:state s' :effects (into effects fx)}))
+          {:state init-state :effects []}
+          events))
+
+(defn run-tests [check!]
+  ;; 1. Superseding an in-flight request cancels old handle and ignores stale late poll
+  (let [req-sap  (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
+        req-asml (api/req-mifid-last-prices {:pairs [{:mic :XAMS :isin "NL0010273215"}] :token "tok"})
+        {:keys [state effects]}
+        (run-events
+         (sm/initial-state)
+         [[:dispatch {:slot :explorer/quote :req req-sap :decoder-fn api/decode-mifid-last-prices
+                      :token "tok" :now-sec 100.0}]
+          [:started  {:slot :explorer/quote :handle 1 :req req-sap}]
+          [:dispatch {:slot :explorer/quote :req req-asml :decoder-fn api/decode-mifid-last-prices
+                      :token "tok" :now-sec 101.0}]
+          [:started  {:slot :explorer/quote :handle 2 :req req-asml}]
+          [:poll-result {:slot :explorer/quote :handle 1 :outcome :complete
+                         :status 200 :headers {} :parsed-body {} :byte-count 2 :now-sec 102.0}]])]
+    (check! "supersede emits start, cancel(1), start in order"
+            [[:net/start {:slot :explorer/quote :req req-sap :timeout-ms 15000}]
+             [:net/cancel-and-release 1]
+             [:net/start {:slot :explorer/quote :req req-asml :timeout-ms 15000}]]
+            effects)
+    (check! "stale handle 1 ignored, handle 2 stays in-flight" true
+            (and (= 2 (get-in state [:in-flight :explorer/quote :handle]))
+                 (nil? (get-in state [:slots :explorer/quote])))))
+
+  ;; 2. 304 Not Modified reuses cache, increments :hits-304, skips :cache/put
+  (let [cached-data {:valid [{:symbol "SAP" :mic :XETR}] :errors []}
+        cached      {:etag "W/\"v1\"" :data cached-data}
+        req         (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
+        req-with-et (assoc-in req [:headers "If-None-Match"] "W/\"v1\"")
+        {:keys [state effects]}
+        (run-events
+         (sm/initial-state)
+         [[:dispatch {:slot :explorer/quote :req req :decoder-fn api/decode-mifid-last-prices
+                      :cached cached :token "tok" :now-sec 200.0}]
+          [:started  {:slot :explorer/quote :handle 7 :req req-with-et}]
+          [:poll-result {:slot :explorer/quote :handle 7 :outcome :complete
+                         :status 304 :headers {"etag" "W/\"v1\""}
+                         :parsed-body nil :byte-count 0 :now-sec 201.0}]])]
+    (check! "304 attaches If-None-Match and skips :cache/put"
+            [[:net/start {:slot :explorer/quote :req req-with-et :timeout-ms 15000}]]
+            effects)
+    (check! "304 increments hits-304 & reuses cached data" true
+            (and (= 1 (get-in state [:telemetry :hits-304]))
+                 (= 0 (get-in state [:telemetry :bytes-rx]))
+                 (= {:status :ready :data cached-data :mode :cached}
+                    (get-in state [:slots :explorer/quote])))))
+
+  ;; 3. 200 OK with ETag decodes MiFID payload, updates :bytes-rx, emits :cache/put
+  (let [req      (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
+        raw-body {"DE0007164600" {"XETR" {"EUR" {"p" 184.42 "t" 1797959100.5 "pcp" 182.10}}}}
+        {:keys [state effects]}
+        (run-events
+         (sm/initial-state)
+         [[:dispatch {:slot :explorer/quote :req req :decoder-fn api/decode-mifid-last-prices
+                      :token "tok" :now-sec 300.0}]
+          [:started  {:slot :explorer/quote :handle 9 :req req}]
+          [:poll-result {:slot :explorer/quote :handle 9 :outcome :complete
+                         :status 200 :headers {"etag" "W/\"v2\""}
+                         :parsed-body raw-body :byte-count 512 :now-sec 301.0}]])
+        slot-val (get-in state [:slots :explorer/quote])]
+    (check! "200 OK sets :live, updates bytes-rx, emits :cache/put" true
+            (and (= :live (:mode slot-val))
+                 (= 1 (count (get-in slot-val [:data :valid])))
+                 (= 512 (get-in state [:telemetry :bytes-rx]))
+                 (= :cache/put (first (second effects))))))
+
+  ;; 4. Handle conservation property across traces
+  (let [req1 (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
+        req2 (api/req-iex-midquote {:tickers ["AAPL"] :token "tok"})
+        traces [[[:dispatch {:slot :s1 :req req1 :decoder-fn api/decode-mifid-last-prices :token "tok" :now-sec 1.0}]
+                 [:started  {:slot :s1 :handle 10 :req req1}]
+                 [:dispatch {:slot :s1 :req req1 :decoder-fn api/decode-mifid-last-prices :token "tok" :now-sec 2.0}]
+                 [:started  {:slot :s1 :handle 11 :req req1}]
+                 [:shutdown]]
+                [[:dispatch {:slot :s1 :req req1 :decoder-fn api/decode-mifid-last-prices :token "tok" :now-sec 1.0}]
+                 [:started  {:slot :s1 :handle 20 :req req1}]
+                 [:dispatch {:slot :s2 :req req2 :decoder-fn api/decode-iex-midquotes :token "tok" :now-sec 1.5}]
+                 [:started  {:slot :s2 :handle 21 :req req2}]
+                 [:poll-result {:slot :s2 :handle 21 :outcome :error :error "timeout"}]
+                 [:shutdown]]]]
+    (doseq [events traces]
+      (let [{:keys [state effects]} (run-events (sm/initial-state) events)
+            started  (set (keep (fn [[ev p]] (when (= ev :started) (:handle p))) events))
+            polled   (set (keep (fn [[ev p]] (when (= ev :poll-result) (:handle p))) events))
+            canceled (set (keep (fn [[fx a]] (when (= fx :net/cancel-and-release) a)) effects))]
+        (check! "handle conservation (every started handle settled or canceled)" true
+                (and (empty? (:in-flight state))
+                     (= started (into polled canceled)))))))
+
+  ;; 5. UI Projection Sanity Laws
+  (let [badge-no-tok (sm/project-connection-badge nil {:slots {:a {:mode :live}}})
+        badge-blank  (sm/project-connection-badge "   " {:slots {:a {:mode :live}}})
+        badge-live   (sm/project-connection-badge "tok" {:slots {:a {:mode :live}}})
+        kpi-strip    (sm/project-kpi-strip {:total-return-pct 0.0 :cagr-pct nil :sharpe nil
+                                            :max-drawdown-pct 0.0 :win-rate-pct nil :trade-count 0})]
+    (check! "Law 1: nil token never projects :live" :sample (:kind badge-no-tok))
+    (check! "Law 1: blank token never projects :live" :sample (:kind badge-blank))
+    (check! "Law 1: valid token + live slot projects :live" :live (:kind badge-live))
+    (check! "Law 2: nil daily-pct projects em-dash" "—" (sm/project-daily-pct {:daily-pct nil}))
+    (check! "Law 3: 0 trades -> Sharpe & Win Rate project N/A" true
+            (and (= "N/A" (:value (nth kpi-strip 2)))
+                 (= "N/A" (:value (nth kpi-strip 4)))))))

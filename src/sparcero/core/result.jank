@@ -1,0 +1,41 @@
+(ns sparcero.core.result)
+
+;; Two-track Result combinators: [:ok value] | [:err {:code kw :field kw :msg str}].
+;; Keeps domain calculations free of exceptions and magic sentinel numbers.
+
+(defn ok [v] [:ok v])
+
+(defn err [code field msg]
+  [:err {:code code :field field :msg msg}])
+
+(defn ok? [res]
+  (and (vector? res) (= :ok (first res))))
+
+(defn err? [res]
+  (and (vector? res) (= :err (first res))))
+
+(defn rmap
+  "One-track -> two-track: transforms :ok value, passes :err through unchanged."
+  [res f]
+  (if (ok? res)
+    (ok (f (second res)))
+    res))
+
+(defn rbind
+  "Chains a Result-returning function, short-circuiting on :err."
+  [res f]
+  (if (ok? res)
+    (f (second res))
+    res))
+
+(defn rmap2
+  "Combines two Results with f; returns the first :err if either fails."
+  [r1 r2 f]
+  (rbind r1 (fn [a] (rmap r2 (fn [b] (f a b))))))
+
+(defn reither
+  "Downward-crossing handler: applies on-err or on-ok at the boundary."
+  [on-err on-ok res]
+  (if (ok? res)
+    (on-ok (second res))
+    (on-err (second res))))

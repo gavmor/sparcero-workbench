@@ -1,0 +1,125 @@
+(ns sparcero.core.experiment
+  (:require [sparcero.core.backtest :as bt]
+            [sparcero.core.result :as r]))
+
+;; Pure declarative hypothesis runner: Cartesian parameter grid expansion,
+;; falsification acceptance verdicts, and CLI flag -> hypothesis desugaring.
+
+(defn expand-param-grid
+  "Expands any vector-valued entry in `params-map` into a sequence of
+   single-value parameter maps (Cartesian product)."
+  [params-map]
+  (if (empty? params-map)
+    [{}]
+    (reduce (fn [acc [k v]]
+              (let [vals (if (and (vector? v) (not (contains? #{:buy :sell} k))) v [v])]
+                (vec (for [m acc, x vals]
+                       (assoc m k x)))))
+            [{}]
+            params-map)))
+
+(defn evaluate-acceptance
+  "Checks `kpis` (and optional `benchmark-kpis`) against `:acceptance` rules."
+  [{:keys [min-trades min-sharpe max-drawdown-pct beat-benchmark]}
+   kpis
+   benchmark-kpis]
+  (let [failed (cond-> []
+                 (and (some? min-trades) (< (:trade-count kpis) min-trades))
+                 (conj :min-trades)
+
+                 (and (some? min-sharpe)
+                      (or (nil? (:sharpe kpis))
+                          (< (:sharpe kpis) min-sharpe)))
+                 (conj :min-sharpe)
+
+                 (and (some? max-drawdown-pct)
+                      (> (:max-drawdown-pct kpis) max-drawdown-pct))
+                 (conj :max-drawdown-pct)
+
+                 (and beat-benchmark benchmark-kpis
+                      (<= (:total-return-pct kpis)
+                          (:total-return-pct benchmark-kpis)))
+                 (conj :beat-benchmark))]
+    (cond-> {:passed?       (empty? failed)
+             :failed-checks failed}
+      benchmark-kpis
+      (assoc :vs-benchmark {:strategy-ret-pct  (:total-return-pct kpis)
+                            :benchmark-ret-pct (:total-return-pct benchmark-kpis)}))))
+
+(defn cli-flags->hypothesis
+  "Desugars quick CLI flags into the exact same canonical hypothesis map
+   used by `--spec <file.edn>`."
+  [{:keys [strategy isin mic ticker interval capital base-ccy fee-bps slippage-bps
+           fast slow z-band fx-hedged?]}]
+  (let [strat-kw (case (str strategy)
+                   "sma"            :sma-crossover
+                   "sma-crossover"  :sma-crossover
+                   "ema"            :ema-crossover
+                   "ema-crossover"  :ema-crossover
+                   "vwap"           :vwap-reversion
+                   "vwap-reversion" :vwap-reversion
+                   "buy-and-hold"   :buy-and-hold
+                   (keyword (or strategy "sma-crossover")))]
+    {:schema/version  1
+     :hypothesis/id   (str (or ticker isin "sap") "-" (name strat-kw))
+     :hypothesis/note "Constructed from CLI flags"
+     :universe        {:instrument {:isin   (or isin "DE0007164600")
+                                    :mic    (if (keyword? mic) mic (keyword (or mic "XETR")))
+                                    :ticker (or ticker "SAP")}
+                       :interval   (or interval "5m")
+                       :data-mode  :sample}
+     :execution       {:initial-capital (double (or capital 10000.0))
+                       :base-ccy        (if (keyword? base-ccy) base-ccy (keyword (or base-ccy "EUR")))
+                       :fee-bps         (double (or fee-bps 5.0))
+                       :slippage-bps    (double (or slippage-bps 2.0))
+                       :position-pct    1.0
+                       :fx-hedged?      (boolean fx-hedged?)}
+     :strategy        {:name   strat-kw
+                       :params (cond-> {}
+                                 fast   (assoc :fast-win (long fast))
+                                 slow   (assoc :slow-win (long slow))
+                                 z-band (assoc :z-band (double z-band)))}
+     :acceptance      {}}))
+
+(defn run-hypothesis
+  "Purely executes a single-run or grid-sweep hypothesis against validated
+   `candles` and `fx-rate-fn`. Returns [:ok result-map] or [:err ...]."
+  [{:keys [hypothesis/id execution strategy acceptance] :as spec}
+   provenance candles fx-rate-fn {:keys [include-curves? run-at run-id]}]
+  (let [param-grid (expand-param-grid (or (:params strategy) {}))
+        bench-key  (:beat-benchmark acceptance)
+        bench-res  (when bench-key
+                     (bt/run-backtest (assoc execution :strategy bench-key)
+                                      candles fx-rate-fn))
+        bench-kpis (when (and bench-res (r/ok? bench-res))
+                     (get-in bench-res [1 :kpis]))
+        sweep?     (> (count param-grid) 1)
+        runs       (mapv
+                    (fn [p]
+                      (let [bt-params (merge execution
+                                             {:strategy (:name strategy)}
+                                             (select-keys strategy [:buy :sell])
+                                             p)]
+                        (r/rmap (bt/run-backtest bt-params candles fx-rate-fn)
+                                (fn [{:keys [kpis equity-curve drawdown-curve trades]}]
+                                  (cond-> {:run/id     run-id
+                                           :run/at     run-at
+                                           :hypothesis (assoc-in spec [:strategy :params] p)
+                                           :provenance provenance
+                                           :verdict    (evaluate-acceptance (or acceptance {}) kpis bench-kpis)
+                                           :kpis       kpis
+                                           :trades     trades}
+                                    (or include-curves? (not sweep?))
+                                    (assoc :curves {:equity   equity-curve
+                                                    :drawdown drawdown-curve}))))))
+                    param-grid)]
+    (if-let [first-err (first (remove r/ok? runs))]
+      first-err
+      (let [results (mapv second runs)]
+        (r/ok (if sweep?
+                {:schema/version 1
+                 :hypothesis/id  id
+                 :sweep-count    (count results)
+                 :any-passed?    (boolean (some #(get-in % [:verdict :passed?]) results))
+                 :runs           results}
+                (assoc (first results) :schema/version 1)))))))

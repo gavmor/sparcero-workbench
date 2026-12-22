@@ -1,0 +1,189 @@
+(ns sparcero.core.model
+  (:include "cmath")
+  (:require [sparcero.core.result :as r]))
+
+;; Canonical EDN domain shapes + smart constructors (Anti-Corruption boundary).
+;; Every monetary value is tagged with :currency; :GBX (London pence) is
+;; normalized to :GBP (/ 100.0) at ingress so cross-venue spreads never suffer
+;; 100x sub-unit mismatches. Timestamps use Unix seconds (double) for
+;; ImPlotScale_Time compatibility.
+
+(def valid-currencies
+  #{:EUR :USD :GBP :CHF :JPY :CAD :AUD :SEK :NOK :DKK :PLN :CZK :HUF :RON :ISK :BGN})
+
+(defn finite-num? [x]
+  (and (number? x)
+       (let [d (double x)]
+         (== 0.0 (- d d)))))
+
+(defn norm-ccy-kw [c]
+  (cond
+    (keyword? c) c
+    (string? c)  (when (seq c) (keyword c))
+    :else        nil))
+
+(defn ->money
+  "Validates a monetary amount and normalizes sub-unit quotes (:GBX -> :GBP)."
+  [amount currency]
+  (let [ccy (norm-ccy-kw currency)]
+    (cond
+      (not (finite-num? amount))
+      (r/err :invalid-number :amount "Amount must be a finite number")
+
+      (= ccy :GBX)
+      (r/ok {:amount (/ (double amount) 100.0)
+             :currency :GBP
+             :raw-currency :GBX})
+
+      (contains? valid-currencies ccy)
+      (r/ok {:amount (double amount)
+             :currency ccy})
+
+      :else
+      (r/err :unknown-currency :currency (str "Unsupported currency: " currency)))))
+
+(defn ->candle
+  "Enforces finite OHLCV, v >= 0, l <= min(o,c) <= max(o,c) <= h, and Unix seconds."
+  [{:keys [t-sec o h l c v currency mic n]}]
+  (let [ccy (norm-ccy-kw currency)]
+    (cond
+      (not (every? finite-num? [t-sec o h l c v]))
+      (r/err :invalid-number :candle "Non-finite OHLCV or timestamp")
+
+      (not (or (= ccy :GBX) (contains? valid-currencies ccy)))
+      (r/err :unknown-currency :currency (str "Unsupported candle currency: " currency))
+
+      :else
+      (let [scale (if (= ccy :GBX) 0.01 1.0)
+            norm-ccy (if (= ccy :GBX) :GBP ccy)
+            o' (* (double o) scale)
+            h' (* (double h) scale)
+            l' (* (double l) scale)
+            c' (* (double c) scale)
+            v' (double v)]
+        (if (or (< v' 0.0)
+                (> l' (+ (min o' c') 1e-9))
+                (< h' (- (max o' c') 1e-9)))
+          (r/err :ohlc-invariant :candle
+                 "Violates l <= min(o,c) <= max(o,c) <= h or v >= 0")
+          (r/ok (cond-> {:t-sec    (double t-sec)
+                         :o        o'
+                         :h        h'
+                         :l        l'
+                         :c        c'
+                         :v        v'
+                         :currency norm-ccy
+                         :mic      (if (keyword? mic) mic (keyword (str mic)))}
+                  (some? n) (assoc :n (long n)))))))))
+
+(defn ->trade
+  "Constructs a canonical microsecond-timestamped MiFID II trade print."
+  [{:keys [t-sec price-amt currency size mic isin trade-id]}]
+  (cond
+    (not (and (finite-num? t-sec) (finite-num? size) (>= (double size) 0.0)))
+    (r/err :invalid-trade :trade "Non-finite timestamp or negative size")
+
+    :else
+    (r/rmap (->money price-amt currency)
+            (fn [p]
+              {:t-sec    (double t-sec)
+               :price    p
+               :size     (double size)
+               :mic      (if (keyword? mic) mic (keyword (str mic)))
+               :isin     isin
+               :trade-id (str trade-id)}))))
+
+(defn ->quote
+  "Constructs a canonical Quote. Leaves :daily-pct nil whenever :pcp is absent
+   or <= 0 so UI/CLI projections render '—' instead of 0.0% or Inf."
+  [{:keys [symbol isin mic price-amt currency bid-amt ask-amt pcp-amt session t-sec provenance]}]
+  (if-not (finite-num? t-sec)
+    (r/err :invalid-timestamp :t-sec "Quote timestamp must be finite")
+    (r/rmap (->money price-amt currency)
+            (fn [price-val]
+              (let [opt-money (fn [amt]
+                                (when (some? amt)
+                                  (r/reither (constantly nil) identity (->money amt currency))))
+                    pcp       (opt-money pcp-amt)
+                    daily-pct (when (and pcp (pos? (:amount pcp)))
+                                (* 100.0 (/ (- (:amount price-val) (:amount pcp))
+                                            (:amount pcp))))]
+                {:symbol     symbol
+                 :isin       isin
+                 :mic        (if (keyword? mic) mic (keyword (str mic)))
+                 :price      price-val
+                 :bid        (opt-money bid-amt)
+                 :ask        (opt-money ask-amt)
+                 :pcp        pcp
+                 :daily-pct  daily-pct
+                 :session    (or session :regular)
+                 :t-sec      (double t-sec)
+                 :provenance provenance})))))
+
+(defn ->fx-rate
+  [{:keys [base quote rate as-of-date source via]}]
+  (let [b (norm-ccy-kw base)
+        q (norm-ccy-kw quote)]
+    (cond
+      (not (and (contains? valid-currencies b)
+                (contains? valid-currencies q)))
+      (r/err :unknown-currency :fx (str "Unsupported FX pair " base "->" quote))
+
+      (not (and (finite-num? rate) (pos? (double rate))))
+      (r/err :invalid-rate :rate "FX rate must be finite and > 0")
+
+      :else
+      (r/ok {:base       b
+             :quote      q
+             :rate       (double rate)
+             :as-of-date (str as-of-date)
+             :source     (str (or source "unknown"))
+             :via        (when via (norm-ccy-kw via))}))))
+
+(defn ->instrument
+  [{:keys [isin figi composite-figi share-class-figi name ticker listings]}]
+  (if (or (not (string? isin)) (empty? isin))
+    (r/err :invalid-isin :isin "ISIN must be a non-empty string")
+    (r/ok {:isin             isin
+           :figi             figi
+           :composite-figi   composite-figi
+           :share-class-figi share-class-figi
+           :name             (or name isin)
+           :ticker           ticker
+           :listings         (vec (or listings []))})))
+
+;; ---------- Currency-Safe Arithmetic ----------
+
+(defn add-money [m1 m2]
+  (if (= (:currency m1) (:currency m2))
+    (r/ok {:amount (+ (:amount m1) (:amount m2))
+           :currency (:currency m1)})
+    (r/err :currency-mismatch :currency
+           (str "Cannot add " (:currency m1) " and " (:currency m2)))))
+
+(defn sub-money [m1 m2]
+  (if (= (:currency m1) (:currency m2))
+    (r/ok {:amount (- (:amount m1) (:amount m2))
+           :currency (:currency m1)})
+    (r/err :currency-mismatch :currency
+           (str "Cannot subtract " (:currency m1) " and " (:currency m2)))))
+
+(defn convert-money
+  "Converts money `m` using an explicit validated FXRate (supports identity,
+   direct base->quote, or inverse quote->base)."
+  [m fx]
+  (let [{:keys [base quote rate]} fx
+        ccy (:currency m)]
+    (cond
+      (and (= ccy quote) (= base quote))
+      (r/ok m)
+
+      (= ccy base)
+      (r/ok {:amount (* (:amount m) rate) :currency quote})
+
+      (and (= ccy quote) (pos? rate))
+      (r/ok {:amount (/ (:amount m) rate) :currency base})
+
+      :else
+      (r/err :fx-pair-mismatch :fx
+             (str "FX " base "->" quote " cannot convert " ccy)))))

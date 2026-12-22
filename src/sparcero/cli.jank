@@ -1,0 +1,335 @@
+(ns sparcero.cli
+  (:include "cstdio")
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.transport-sm :as sm]
+            [sparcero.core.venue :as venue]
+            [sparcero.shell.cache :as cache]
+            [sparcero.shell.cli-fmt :as fmt]
+            [sparcero.shell.transport :as tx]))
+
+(defn- exit! [code]
+  (cpp/std.fflush cpp/nullptr)
+  (cpp/std._Exit (int code)))
+
+;; Imperative CLI shell (sparcero-cli.com).
+;; Subcommands: resolve, prices, sync, backtest.
+;; Works completely offline on validated sample data / snapshots when
+;; SPARCERO_API_TOKEN is unset; switches seamlessly to live :net/http when set.
+
+(defn- usage []
+  (println "Sparcero Market Data Workbench CLI")
+  (println "Usage:")
+  (println "  sparcero-cli resolve <isin|ticker|name> [--mic XETR] [--format table|edn]")
+  (println "  sparcero-cli prices [--pairs XETR:DE0007164600,XAMS:NL0010273215] [--base EUR] [--format table|edn]")
+  (println "  sparcero-cli sync [--watchlist watchlist.edn] [--cache-dir data/cache]")
+  (println "  sparcero-cli backtest [--spec hypotheses/file.edn | --strategy sma --fast 6 --slow 18]")
+  (println "                        [--snapshot snapshots/file.edn] [--data cached.edn]")
+  (println "                        [--out results/out.edn] [--include-curves]"))
+
+(defn- fetch-slot! [tx-atom cache-dir opts]
+  (tx/dispatch! tx-atom (assoc opts :cache-dir cache-dir))
+  (tx/await-all! tx-atom cache-dir)
+  (get-in @tx-atom [:slots (:slot opts)]))
+
+;; ---------- resolve ----------
+
+(defn- cmd-resolve [pos opts token cache-dir]
+  (let [q      (first pos)
+        fmt-m  (or (:format opts) "table")]
+    (when (str/blank? q)
+      (println "Error: resolve requires an ISIN, ticker, or name")
+      (exit! 2))
+    (let [tx-atom (atom (sm/initial-state))
+          q-up    (str/upper-case q)
+          sample-fn (fn []
+                      (let [insts (sample/load-sample-instruments)]
+                        (or (first (filter #(or (= q-up (:isin %))
+                                                (= q-up (str/upper-case (or (:ticker %) "")))
+                                                (str/includes? (str/upper-case (:name %)) q-up))
+                                           insts))
+                            (first insts))))
+          slot-res (fetch-slot! tx-atom cache-dir
+                                {:slot       :cli/resolve
+                                 :req        (api/req-isin-resolve {:isin q-up :mic (:mic opts) :token token})
+                                 :decoder-fn api/decode-isin-resolve
+                                 :sample-fn  sample-fn
+                                 :token      token})]
+      (tx/shutdown! tx-atom cache-dir)
+      (if-let [err (:error slot-res)]
+        (do (println "Error:" err) (exit! 2))
+        (let [inst (:data slot-res)]
+          (if (= fmt-m "edn")
+            (println (pr-str inst))
+            (do
+              (println (str (:name inst) "  ISIN=" (:isin inst)
+                            "  FIGI=" (or (:figi inst) "—")
+                            "  mode=" (name (:mode slot-res))))
+              (println (fmt/format-table
+                        ["MIC" "TICKER" "CCY" "ORIGIN"]
+                        (map (fn [{:keys [mic ticker currency origin]}]
+                               [(name mic) ticker (name currency) (or origin "—")])
+                             (:listings inst)))))))))))
+
+;; ---------- prices ----------
+
+(defn- cmd-prices [opts token cache-dir]
+  (let [fmt-m     (or (:format opts) "table")
+        base-ccy  (keyword (str/upper-case (or (:base opts) "EUR")))
+        [pt pairs] (fmt/parse-mic-isin-pairs (:pairs opts))]
+    (when (= :err pt)
+      (println "Error:" pairs)
+      (exit! 2))
+    (let [tx-atom   (atom (sm/initial-state))
+          use-pairs (if (seq pairs)
+                      pairs
+                      [{:mic :XETR :isin "DE0007164600"}
+                       {:mic :XAMS :isin "NL0010273215"}
+                       {:mic :XLON :isin "NL0010273215"}
+                       {:mic :XLON :isin "GB0009895292"}
+                       {:mic :XETR :isin "GB0009895292"}])
+          wanted    (set (map (fn [{:keys [mic isin]}] [mic isin]) use-pairs))]
+      ;; Dispatch MiFID II + FX rates concurrently!
+      (tx/dispatch! tx-atom
+                    {:slot       :cli/fx
+                     :req        (api/req-fx-latest {:base :EUR :token token})
+                     :decoder-fn api/decode-fx-latest
+                     :sample-fn  sample/load-sample-fx-rates
+                     :token      token
+                     :cache-dir  cache-dir})
+      (tx/dispatch! tx-atom
+                    {:slot       :cli/mifid
+                     :req        (api/req-mifid-last-prices {:pairs use-pairs :token token})
+                     :decoder-fn api/decode-mifid-last-prices
+                     :sample-fn  (fn []
+                                   (let [all (sample/load-sample-mifid-quotes)]
+                                     (if (seq pairs)
+                                       (update all :valid #(vec (filter (fn [q] (contains? wanted [(:mic q) (:isin q)])) %)))
+                                       all)))
+                     :token      token
+                     :cache-dir  cache-dir})
+      (tx/await-all! tx-atom cache-dir)
+      (let [fx-slot    (get-in @tx-atom [:slots :cli/fx])
+            mifid-slot (get-in @tx-atom [:slots :cli/mifid])]
+        (tx/shutdown! tx-atom cache-dir)
+        (when-let [e (or (:error fx-slot) (:error mifid-slot))]
+          (println "Error:" e)
+          (exit! 2))
+        (let [fx-idx (venue/build-fx-index (get-in fx-slot [:data :valid]))
+              quotes (get-in mifid-slot [:data :valid])
+              cmp    (venue/compare-venues fx-idx base-ccy quotes)]
+          (if (= fmt-m "edn")
+            (println (pr-str cmp))
+            (do
+              (println (str "Multi-Venue Prices (base=" (name base-ccy)
+                            "  mode=" (name (:mode mifid-slot))
+                            (when-let [sp (:spread-bps cmp)]
+                              (format "  spread={:.1f} bps" (double sp)))
+                            ")"))
+              (println (fmt/format-table
+                        ["ISIN" "MIC" "NATIVE" "DAILY %" (str "IN " (name base-ccy)) "FX DATE/SRC" "SOURCE"]
+                        (map (fn [q]
+                               (let [nat  (:price q)
+                                     conv (:converted q)]
+                                 [(:isin q)
+                                  (name (:mic q))
+                                  (str (format "{:.2f} {}" (double (:amount nat)) (name (:currency nat)))
+                                       (when (= :GBX (:raw-currency nat)) " (GBX)"))
+                                  (sm/project-daily-pct q)
+                                  (format "{:.2f} {}" (double (get-in conv [:price :amount])) (name base-ccy))
+                                  (str (:fx-as-of conv) " " (:fx-source conv))
+                                  (name (or (get-in q [:provenance :source]) (:mode mifid-slot)))]))
+                             (:rows cmp)))))))))))
+
+;; ---------- sync (concurrent watchlist pipeline through transport-sm) ----------
+
+(defn- cmd-sync [opts token cache-dir]
+  (let [wl-path (or (:watchlist opts) "watchlist.edn")
+        wl-res  (cache/read-edn-file wl-path)]
+    (when (r/err? wl-res)
+      (println "Error:" (get-in wl-res [1 :msg]))
+      (exit! 2))
+    (let [{:keys [base-ccy eu-pairs iex-tickers candles]} (second wl-res)
+          tx-atom (atom (sm/initial-state))]
+      (tx/dispatch! tx-atom
+                    {:slot       :sync/fx
+                     :req        (api/req-fx-latest {:base (or base-ccy :EUR) :token token})
+                     :decoder-fn api/decode-fx-latest
+                     :sample-fn  sample/load-sample-fx-rates
+                     :token      token
+                     :cache-dir  cache-dir})
+      (when (seq eu-pairs)
+        (tx/dispatch! tx-atom
+                      {:slot       :sync/mifid-prices
+                       :req        (api/req-mifid-last-prices {:pairs eu-pairs :token token})
+                       :decoder-fn api/decode-mifid-last-prices
+                       :sample-fn  sample/load-sample-mifid-quotes
+                       :token      token
+                       :cache-dir  cache-dir}))
+      (when (seq iex-tickers)
+        (tx/dispatch! tx-atom
+                      {:slot       :sync/iex
+                       :req        (api/req-iex-midquote {:tickers iex-tickers :token token})
+                       :decoder-fn api/decode-iex-midquotes
+                       :sample-fn  sample/load-sample-iex-quotes
+                       :token      token
+                       :cache-dir  cache-dir}))
+      (doseq [[idx {:keys [isin mic interval]}] (map-indexed vector (or candles []))]
+        (tx/dispatch! tx-atom
+                      {:slot       (keyword "sync" (str "candles-" idx))
+                       :req        (api/req-mifid-candles {:isin isin :mic mic :interval interval :token token})
+                       :decoder-fn api/decode-mifid-candles
+                       :sample-fn  #(sample/load-sample-candles isin mic interval)
+                       :token      token
+                       :cache-dir  cache-dir}))
+      (tx/await-all! tx-atom cache-dir)
+      (let [st @tx-atom
+            tel (:telemetry st)]
+        (tx/shutdown! tx-atom cache-dir)
+        ;; Also persist a frozen snapshot bundle for offline replay
+        (let [c0 (get-in st [:slots :sync/candles-0 :data :valid])
+              fx (get-in st [:slots :sync/fx :data :valid])]
+          (when (seq c0)
+            (cache/write-edn-file!
+             (str cache-dir "/latest-snapshot.edn")
+             {:schema/version 1
+              :snapshot/id    "watchlist-latest"
+              :provenance     {:source (:mode tel) :as-of (tx/now-epoch-sec) :delayed? true}
+              :candles        c0
+              :fx-series      (or fx [])})))
+        (println (str "Sync complete: slots=" (count (:slots st))
+                      " mode=" (name (:mode tel))
+                      " hits-304=" (:hits-304 tel)
+                      " bytes-rx=" (:bytes-rx tel)))
+        (doseq [[slot info] (sort-by (comp str first) (:slots st))]
+          (println (str "  " slot " -> "
+                        (if-let [e (:error info)]
+                          (str "ERROR: " e)
+                          (str (name (:mode info)) " (" (count (get-in info [:data :valid])) " records)")))))))))
+
+;; ---------- backtest ----------
+
+(defn- load-backtest-spec [opts]
+  (if-let [spec-path (:spec opts)]
+    (cache/read-edn-file spec-path)
+    (r/ok (exp/cli-flags->hypothesis
+           {:strategy     (:strategy opts)
+            :isin         (:isin opts)
+            :mic          (:mic opts)
+            :ticker       (:ticker opts)
+            :interval     (:interval opts)
+            :capital      (when-let [v (:capital opts)] (cpp/std.atof v))
+            :base-ccy     (:base opts)
+            :fee-bps      (when-let [v (:fee-bps opts)] (cpp/std.atof v))
+            :slippage-bps (when-let [v (:slippage-bps opts)] (cpp/std.atof v))
+            :fast         (when-let [v (:fast opts)] (cpp/std.atoi v))
+            :slow         (when-let [v (:slow opts)] (cpp/std.atoi v))
+            :z-band       (when-let [v (:z-band opts)] (cpp/std.atof v))
+            :fx-hedged?   (boolean (:fx-hedged opts))}))))
+
+(defn- resolve-backtest-data [spec opts token cache-dir]
+  (cond
+    (:snapshot opts)
+    (r/rmap (cache/read-edn-file (:snapshot opts))
+            (fn [snap]
+              (let [fx-idx (venue/build-fx-index (or (:fx-series snap) []))]
+                {:provenance (:provenance snap)
+                 :candles    (:candles snap)
+                 :fx-rate-fn (venue/fx-rate-fn-from-index fx-idx)})))
+
+    (:data opts)
+    (r/rmap (cache/read-edn-file (:data opts))
+            (fn [d]
+              (let [candles (or (:candles d) (get-in d [:data :valid]) (when (vector? d) d) [])]
+                {:provenance {:source :cached :as-of (tx/now-epoch-sec) :delayed? true}
+                 :candles    candles
+                 :fx-rate-fn (constantly 1.0)})))
+
+    :else
+    (let [{:keys [instrument interval data-mode]} (:universe spec)
+          {:keys [isin mic ticker]} instrument
+          use-token (if (= data-mode :sample) nil token)
+          tx-atom   (atom (sm/initial-state))
+          slot-res  (fetch-slot! tx-atom cache-dir
+                                 {:slot       :bt/candles
+                                  :req        (if (= mic :IEX)
+                                                (api/req-iex-ohlcv-jsonl {:ticker ticker :token use-token})
+                                                (api/req-mifid-candles {:isin isin :mic mic :interval (or interval "5m") :token use-token}))
+                                  :decoder-fn (if (= mic :IEX) api/decode-iex-jsonl api/decode-mifid-candles)
+                                  :jsonl?     (= mic :IEX)
+                                  :sample-fn  #(sample/load-sample-candles (or isin "DE0007164600")
+                                                                           (or mic :XETR)
+                                                                           (or interval "5m"))
+                                  :token      use-token})
+          fx-idx    (venue/build-fx-index (:valid (sample/load-sample-fx-rates)))]
+      (tx/shutdown! tx-atom cache-dir)
+      (if-let [e (:error slot-res)]
+        (r/err :net-error :http e)
+        (r/ok {:provenance {:source (:mode slot-res) :as-of (tx/now-epoch-sec) :delayed? true}
+               :candles    (get-in slot-res [:data :valid])
+               :fx-rate-fn (venue/fx-rate-fn-from-index fx-idx)})))))
+
+(defn- print-backtest-summary! [out-data]
+  (let [runs (or (:runs out-data) [out-data])]
+    (println (fmt/format-table
+              ["HYPOTHESIS" "PARAMS" "RETURN" "SHARPE" "MAX DD" "WIN %" "TRADES" "VERDICT"]
+              (map (fn [{:keys [kpis verdict hypothesis]}]
+                     [(:hypothesis/id hypothesis)
+                      (pr-str (get-in hypothesis [:strategy :params]))
+                      (format "{:+.2f}%" (double (:total-return-pct kpis)))
+                      (if-let [s (:sharpe kpis)] (format "{:.2f}" (double s)) "N/A")
+                      (format "-{:.2f}%" (double (:max-drawdown-pct kpis)))
+                      (if-let [w (:win-rate-pct kpis)] (format "{:.1f}%" (double w)) "N/A")
+                      (str (:trade-count kpis))
+                      (if (:passed? verdict) "PASS" (str "FAIL " (:failed-checks verdict)))])
+                   runs)))))
+
+(defn- cmd-backtest [opts token cache-dir]
+  (let [now-sec (tx/now-epoch-sec)
+        outcome (r/rbind (load-backtest-spec opts)
+                         (fn [spec]
+                           (r/rbind (resolve-backtest-data spec opts token cache-dir)
+                                    (fn [{:keys [provenance candles fx-rate-fn]}]
+                                      (exp/run-hypothesis
+                                       spec provenance candles fx-rate-fn
+                                       {:include-curves? (boolean (:include-curves opts))
+                                        :run-at          (long now-sec)
+                                        :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})))))]
+    (r/reither
+     (fn [{:keys [code msg]}]
+       (println (str "Error [" (name code) "]: " msg))
+       (exit! 2))
+     (fn [result-edn]
+       (when-let [out-path (:out opts)]
+         (cache/write-edn-file! out-path result-edn))
+       (if (= "edn" (:format opts))
+         (println (pr-str result-edn))
+         (print-backtest-summary! result-edn))
+       (let [passed? (if (:runs result-edn)
+                       (:any-passed? result-edn)
+                       (get-in result-edn [:verdict :passed?]))]
+         (exit! (if passed? 0 1))))
+     outcome)))
+
+(defn -main [& args]
+  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :help})
+        token     (tx/getenv-str "SPARCERO_API_TOKEN")
+        cache-dir (or (:cache-dir opts) "data/cache")]
+    (cond
+      (or (nil? cmd) (= cmd "help") (= cmd "--help") (:help opts))
+      (usage)
+
+      (= cmd "resolve")  (cmd-resolve pos opts token cache-dir)
+      (= cmd "prices")   (cmd-prices opts token cache-dir)
+      (= cmd "sync")     (cmd-sync opts token cache-dir)
+      (= cmd "backtest") (cmd-backtest opts token cache-dir)
+
+      :else
+      (do (println (str "Unknown command: " cmd))
+          (usage)
+          (exit! 2)))))

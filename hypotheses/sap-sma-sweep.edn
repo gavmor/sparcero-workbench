@@ -1,0 +1,26 @@
+{:schema/version 1
+ :hypothesis/id  "sap-sma-grid-sweep"
+ :hypothesis/note "Cartesian grid sweep over SMA(fast, slow) crossover on SAP (XETR) against buy-and-hold."
+
+ :universe
+ {:instrument {:isin "DE0007164600" :mic :XETR :ticker "SAP"}
+  :interval   "5m"
+  :range      {:from "2026-12-01" :to "2026-12-22"}
+  :data-mode  :sample}
+
+ :execution
+ {:initial-capital 10000.0
+  :base-ccy        :EUR
+  :fee-bps         5.0
+  :slippage-bps    2.0
+  :position-pct    1.0
+  :fx-hedged?      false}
+
+ :strategy
+ {:name   :sma-crossover
+  :params {:fast-win [4 6 8]
+           :slow-win [14 20]}}
+
+ :acceptance
+ {:min-trades       2
+  :max-drawdown-pct 20.0}}

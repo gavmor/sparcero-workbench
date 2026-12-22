@@ -1,0 +1,25 @@
+(ns sparcero.test-runner
+  (:require [sparcero.core.backtest-experiment-test :as bt-test]
+            [sparcero.core.model-api-venue-test :as mav-test]
+            [sparcero.core.transport-sm-test :as sm-test]))
+
+(defn -main [& _args]
+  (let [passed (atom 0)
+        failed (atom 0)
+        check! (fn [label expected actual]
+                 (if (= expected actual)
+                   (do (swap! passed inc)
+                       (println "ok  " label))
+                   (do (swap! failed inc)
+                       (println "FAIL" label
+                                "expected" (pr-str expected)
+                                "got" (pr-str actual)))))]
+    (println "==> model / api / venue tests")
+    (mav-test/run-tests check!)
+    (println "==> backtest / experiment tests")
+    (bt-test/run-tests check!)
+    (println "==> transport-sm / projection tests")
+    (sm-test/run-tests check!)
+    (println (str "\nTotal: " @passed " passed, " @failed " failed"))
+    (when (pos? @failed)
+      (cpp/std.exit 1))))

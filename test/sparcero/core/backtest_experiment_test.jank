@@ -1,0 +1,124 @@
+(ns sparcero.core.backtest-experiment-test
+  (:include "cmath")
+  (:require [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+(defn- approx=
+  ([a b] (approx= a b 1e-5))
+  ([a b eps] (<= (cpp/fabs (- (double a) (double b))) eps)))
+
+(defn- make-candle [t-sec o h l c v currency]
+  (let [[tag val] (m/->candle {:t-sec t-sec :o o :h h :l l :c c :v v
+                               :currency currency :mic :XETR})]
+    (when-not (= tag :ok)
+      (throw (str "Invalid test candle: " val)))
+    val))
+
+(defn- linear-candles [closes currency]
+  (vec (map-indexed
+        (fn [i c]
+          (let [c (double c)
+                t (+ 1790000000.0 (* (double i) 86400.0))]
+            (make-candle t c (* c 1.01) (* c 0.99) c 10000.0 currency)))
+        closes)))
+
+(def unit-fx (constantly 1.0))
+
+(defn run-tests [check!]
+  ;; 1. Zero-trade & single-bar NaN freedom
+  (let [flat   (linear-candles (repeat 40 100.0) :EUR)
+        single (linear-candles [100.0] :EUR)
+        base-p {:initial-capital 10000.0 :base-ccy :EUR :strategy :sma-crossover}]
+    (doseq [[label series] [["flat" flat] ["single-bar" single]]]
+      (let [[tag {:keys [kpis equity-curve drawdown-curve]}]
+            (bt/run-backtest base-p series unit-fx)]
+        (check! (str label " ok & 0 trades") true (and (= :ok tag) (zero? (:trade-count kpis))))
+        (check! (str label " nil sharpe & win-rate") true (and (nil? (:sharpe kpis)) (nil? (:win-rate-pct kpis))))
+        (check! (str label " finite curves") true
+                (and (every? #(or (nil? %) (m/finite-num? %)) (vals kpis))
+                     (every? #(m/finite-num? (:v %)) equity-curve)
+                     (every? #(m/finite-num? (:v %)) drawdown-curve))))))
+
+  ;; 2. Buy-and-hold exact price-ratio conservation
+  (doseq [closes [[100.0 110.0 95.0 125.0] [50.0 40.0 30.0 25.0]]]
+    (let [candles (linear-candles closes :EUR)
+          [tag {:keys [kpis equity-curve trades]}]
+          (bt/run-backtest {:initial-capital 10000.0 :base-ccy :EUR :strategy :buy-and-hold
+                            :fee-bps 0.0 :slippage-bps 0.0 :position-pct 1.0}
+                           candles unit-fx)
+          expected (* 10000.0 (/ (last closes) (first closes)))]
+      (check! "buy-and-hold exact conservation" true
+              (and (= :ok tag)
+                   (= 1 (count trades))
+                   (approx= expected (:v (last equity-curve)) 1e-4)
+                   (approx= (* 100.0 (/ (- (last closes) (first closes)) (first closes)))
+                            (:total-return-pct kpis) 1e-4)))))
+
+  ;; 3. Fee & slippage monotonicity
+  (let [closes [100 102 105 108 112 110 106 101 96 92 95 100 107 115 112 105 98]
+        candles (linear-candles closes :EUR)
+        run-at  (fn [fee slip]
+                  (let [[tag res] (bt/run-backtest {:initial-capital 10000.0 :base-ccy :EUR
+                                                    :strategy :sma-crossover :fast-win 3 :slow-win 8
+                                                    :fee-bps fee :slippage-bps slip}
+                                                   candles unit-fx)]
+                    (when (and (= :ok tag) (pos? (get-in res [:kpis :trade-count])))
+                      (:v (last (:equity-curve res))))))
+        eq-free (run-at 0.0 0.0)
+        eq-low  (run-at 5.0 2.0)
+        eq-high (run-at 25.0 10.0)]
+    (check! "fee/slippage monotonicity" true
+            (and (some? eq-free) (some? eq-low) (some? eq-high)
+                 (> eq-free eq-low) (> eq-low eq-high))))
+
+  ;; 4. FX hedge invariance & divergence
+  (let [candles (linear-candles [100.0 100.0 100.0 100.0] :USD)
+        base-p  {:initial-capital 10000.0 :base-ccy :EUR :strategy :buy-and-hold}
+        const-fx (constantly 0.90)
+        move-fx  (fn [t _ _] (if (> t 1790086400.0) 0.80 0.90))
+        [_ hc] (bt/run-backtest (assoc base-p :fx-hedged? true) candles const-fx)
+        [_ uc] (bt/run-backtest (assoc base-p :fx-hedged? false) candles const-fx)
+        [_ hm] (bt/run-backtest (assoc base-p :fx-hedged? true) candles move-fx)
+        [_ um] (bt/run-backtest (assoc base-p :fx-hedged? false) candles move-fx)]
+    (check! "constant FX hedged == unhedged" true
+            (approx= (:v (last (:equity-curve hc))) (:v (last (:equity-curve uc)))))
+    (check! "depreciating FX hedged preserves 10000 while unhedged drops" true
+            (and (approx= 10000.0 (:v (last (:equity-curve hm))))
+                 (< (:v (last (:equity-curve um))) 9000.0))))
+
+  ;; 5. Curve lengths & drawdown invariant
+  (let [candles (linear-candles [100 120 90 110 80 130] :EUR)
+        [tag {:keys [kpis equity-curve drawdown-curve]}]
+        (bt/run-backtest {:initial-capital 10000.0 :base-ccy :EUR :strategy :buy-and-hold}
+                         candles unit-fx)
+        curve-max-dd (apply max (map #(- (:v %)) drawdown-curve))]
+    (check! "curve lengths and max drawdown match" true
+            (and (= :ok tag)
+                 (= (count candles) (count equity-curve) (count drawdown-curve))
+                 (every? #(<= -100.0 (:v %) 0.0) drawdown-curve)
+                 (approx= curve-max-dd (:max-drawdown-pct kpis)))))
+
+  ;; 6. Bounded :expr AST strategy
+  (let [candles (linear-candles [100 95 90 92 98 105 110] :EUR)
+        [tag res] (bt/run-backtest
+                   {:initial-capital 10000.0 :base-ccy :EUR :strategy :expr
+                    :buy  [:lt :c [:mul :vwap 0.98]]
+                    :sell [:gt :c [:mul :vwap 1.01]]}
+                   candles unit-fx)]
+    (check! "bounded :expr AST executes trades" true
+            (and (= :ok tag) (>= (get-in res [:kpis :trade-count]) 2))))
+
+  ;; 7. Experiment grid sweep & acceptance falsification
+  (let [candles (linear-candles [100 102 105 108 112 110 106 101 96 92 95 100 107 115 112 105 98] :EUR)
+        spec    {:schema/version 1
+                 :hypothesis/id "grid-test"
+                 :execution {:initial-capital 10000.0 :base-ccy :EUR :fee-bps 5.0 :slippage-bps 2.0}
+                 :strategy  {:name :sma-crossover :params {:fast-win [2 3] :slow-win [6 8]}}
+                 :acceptance {:min-trades 1 :max-drawdown-pct 50.0}}
+        [tag out] (exp/run-hypothesis spec {:source :sample} candles unit-fx {:run-id "r1" :run-at "2026-12-22"})]
+    (check! "grid sweep produces 2x2=4 runs" true
+            (and (= :ok tag) (= 4 (:sweep-count out)) (= 4 (count (:runs out)))))
+    (check! "CLI flag desugaring matches schema" :sma-crossover
+            (get-in (exp/cli-flags->hypothesis {:strategy "sma" :fast 5 :slow 20}) [:strategy :name]))))

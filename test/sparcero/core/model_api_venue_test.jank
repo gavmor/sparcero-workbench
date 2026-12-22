@@ -1,0 +1,90 @@
+(ns sparcero.core.model-api-venue-test
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.venue :as venue]))
+
+(defn- approx=
+  ([a b] (approx= a b 1e-6))
+  ([a b eps] (<= (cpp/fabs (- (double a) (double b))) eps)))
+
+(defn run-tests [check!]
+  ;; 1. GBX -> GBP normalization + currency safety
+  (let [[t1 m1] (m/->money 11840.0 :GBX)
+        [t2 m2] (m/->money 100.0 :EUR)
+        [t3 m3] (m/->money 50.0 :GBP)]
+    (check! "GBX normalized to GBP" true (and (= :ok t1) (= :GBP (:currency m1)) (approx= 118.40 (:amount m1))))
+    (check! "mixed currency add fails" true (r/err? (m/add-money m1 m2)))
+    (check! "same currency add succeeds" true
+            (let [[ta va] (m/add-money m1 m3)]
+              (and (= :ok ta) (= :GBP (:currency va)) (approx= 168.40 (:amount va))))))
+
+  ;; 2. OHLC invariant enforcement
+  (check! "valid candle passes" true
+          (r/ok? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})))
+  (check! "low > open rejected" true
+          (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 101.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})))
+  (check! "negative volume rejected" true
+          (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v -1.0 :currency :EUR :mic :XETR})))
+
+  ;; 3. Quote daily-pct nil when pcp absent or 0
+  (let [[_ q-nil]  (m/->quote {:symbol "SAP" :isin "DE0007164600" :mic :XETR :price-amt 180.0 :currency :EUR :pcp-amt nil :t-sec 100.0})
+        [_ q-zero] (m/->quote {:symbol "SAP" :isin "DE0007164600" :mic :XETR :price-amt 180.0 :currency :EUR :pcp-amt 0.0 :t-sec 100.0})
+        [_ q-ok]   (m/->quote {:symbol "SAP" :isin "DE0007164600" :mic :XETR :price-amt 110.0 :currency :EUR :pcp-amt 100.0 :t-sec 100.0})]
+    (check! "nil pcp -> nil daily-pct" nil (:daily-pct q-nil))
+    (check! "zero pcp -> nil daily-pct" nil (:daily-pct q-zero))
+    (check! "valid pcp -> +10% daily-pct" true (approx= 10.0 (:daily-pct q-ok))))
+
+  ;; 4. API endpoint contracts: trailing slash, auth isolation, exact params
+  (let [r-mifid (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
+        r-cand  (api/req-mifid-candles {:isin "DE0007164600" :mic :XETR :interval "5m" :token "tok"})
+        r-iex   (api/req-iex-midquote {:tickers ["AAPL" "MSFT"] :token "tok"})
+        r-jsonl (api/req-iex-ohlcv-jsonl {:ticker "AAPL" :token "tok"})
+        r-fx    (api/req-fx-latest {:base :EUR :token "tok"})]
+    (check! "MiFID last-prices trailing slash" true (str/ends-with? (:url r-mifid) "/cgi/last-prices-pc/"))
+    (check! "MiFID uses Bearer header" "Bearer tok" (get-in r-mifid [:headers "Authorization"]))
+    (check! "MiFID candles uses operatingVenue" "XETR" (get-in r-cand [:query "operatingVenue"]))
+    (check! "IEX uses query api_key, never Bearer" true
+            (and (= "tok" (get-in r-iex [:query "api_key"]))
+                 (nil? (get-in r-iex [:headers "Authorization"]))
+                 (= "AAPL,MSFT" (get-in r-iex [:query "tickers"]))))
+    (check! "IEX JSONL sets prices=decimal" "decimal" (get-in r-jsonl [:query "prices"]))
+    (check! "FX uses query api_key, never Bearer" true
+            (and (= "tok" (get-in r-fx [:query "api_key"]))
+                 (nil? (get-in r-fx [:headers "Authorization"]))
+                 (str/ends-with? (:url r-fx) "/cgi/latest/"))))
+
+  ;; 5. Sample data passes cleanly through live core.api decoders with zero errors
+  (let [mq (sample/load-sample-mifid-quotes)
+        iq (sample/load-sample-iex-quotes)
+        fx (sample/load-sample-fx-rates)
+        cs (sample/load-sample-candles "DE0007164600" :XETR "5m")
+        ts (sample/load-sample-trades "DE0007164600" :XETR)
+        insts (sample/load-sample-instruments)]
+    (check! "sample MiFID quotes zero errors" true (and (pos? (count (:valid mq))) (empty? (:errors mq))))
+    (check! "sample IEX quotes zero errors"   true (and (= 4 (count (:valid iq))) (empty? (:errors iq))))
+    (check! "sample FX rates zero errors"     true (and (>= (count (:valid fx)) 6) (empty? (:errors fx))))
+    (check! "sample candles zero errors"      true (and (= 96 (count (:valid cs))) (empty? (:errors cs))))
+    (check! "sample trades zero errors"       true (and (= 54 (count (:valid ts))) (empty? (:errors ts))))
+    (check! "sample instruments decoded"      5 (count insts))
+
+    ;; 6. Cross-venue comparison with GBX normalization (ASML on XAMS EUR + XLON GBX)
+    (let [fx-idx (venue/build-fx-index (:valid fx))
+          asml-qs (filter #(= "NL0010273215" (:isin %)) (:valid mq))
+          cmp     (venue/compare-venues fx-idx :EUR asml-qs)]
+      (check! "ASML 4 venues compared" 4 (:venue-count cmp))
+      ;; XLON was 72150 GBX -> 721.50 GBP -> ~837.01 EUR (spread should be < 20 bps, NOT 100x!)
+      (check! "GBX normalization prevents 100x spread illusion" true
+              (and (some? (:spread-bps cmp)) (< (:spread-bps cmp) 50.0))))
+
+    ;; 7. VWAP & decimation
+    (let [[tv vwap] (venue/compute-vwap (:valid ts))
+          decimated (venue/decimate-points (:valid cs) 20)]
+      (check! "VWAP succeeds" true (and (= :ok tv) (pos? (:amount vwap)) (= :EUR (:currency vwap))))
+      (check! "decimation preserves endpoints & cap" true
+              (and (= 20 (count decimated))
+                   (= (first (:valid cs)) (first decimated))
+                   (= (last (:valid cs)) (last decimated)))))))

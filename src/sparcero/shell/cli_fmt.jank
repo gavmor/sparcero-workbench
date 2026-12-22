@@ -1,0 +1,70 @@
+(ns sparcero.shell.cli-fmt
+  (:require [clojure.string :as str]))
+
+;; Thin pure-ClojureNative CLI presenter: flag parsing, pair validation,
+;; and aligned column table formatting (zero JVM interop).
+
+(defn parse-cli-args
+  "Parses [cmd & flags-and-pos] into {:cmd str :opts {...} :pos [...]}.
+   Supports --flag value, --flag=value, and boolean flags."
+  [args boolean-flags]
+  (let [[cmd & more] args]
+    (loop [xs more, opts {}, pos []]
+      (if (empty? xs)
+        {:cmd cmd :opts opts :pos pos}
+        (let [tok (first xs)]
+          (cond
+            (str/starts-with? tok "--")
+            (let [body (subs tok 2)
+                  eq   (str/index-of body "=")]
+              (if eq
+                (let [k (keyword (subs body 0 eq))
+                      v (subs body (inc eq))]
+                  (recur (rest xs) (assoc opts k v) pos))
+                (let [k (keyword body)]
+                  (if (contains? boolean-flags k)
+                    (recur (rest xs) (assoc opts k true) pos)
+                    (recur (drop 2 xs) (assoc opts k (second xs)) pos)))))
+
+            :else
+            (recur (rest xs) opts (conj pos tok))))))))
+
+(defn- pad-right [s width]
+  (let [n (count s)]
+    (if (>= n width)
+      s
+      (str s (apply str (repeat (- width n) " "))))))
+
+(defn format-table
+  "Formats headers (vector of strings) and rows (seq of vectors of strings)
+   into a clean aligned monospace table."
+  [headers rows]
+  (let [all-rows (cons headers (mapv #(mapv str %) rows))
+        ncols    (count headers)
+        widths   (mapv (fn [col]
+                         (apply max 1 (map #(count (str (nth % col ""))) all-rows)))
+                       (range ncols))
+        fmt-row  (fn [r]
+                   (str/join "  " (map-indexed (fn [i w] (pad-right (str (nth r i "")) w)) widths)))
+        rule     (str/join "  " (map #(apply str (repeat % "-")) widths))]
+    (str/join "\n" (concat [(fmt-row headers) rule]
+                           (map fmt-row rows)))))
+
+(defn parse-mic-isin-pairs
+  "Validates comma-separated MIC:ISIN strings at the CLI edge.
+   Returns [:ok [{:mic :XETR :isin \"DE0007164600\"} ...]] or [:err msg]."
+  [s]
+  (if (or (nil? s) (str/blank? s))
+    [:ok []]
+    (let [parts (remove str/blank? (map str/trim (str/split s #",")))]
+      (reduce (fn [acc item]
+                (if (= :err (first acc))
+                  acc
+                  (let [idx (str/index-of item ":")]
+                    (if (and idx (> idx 0) (< (inc idx) (count item)))
+                      [:ok (conj (second acc)
+                                 {:mic  (keyword (str/upper-case (subs item 0 idx)))
+                                  :isin (str/upper-case (subs item (inc idx)))})]
+                      [:err (str "Invalid MIC:ISIN pair: '" item "' (expected e.g. XETR:DE0007164600)")]))))
+              [:ok []]
+              parts))))
