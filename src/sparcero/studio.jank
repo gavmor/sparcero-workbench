@@ -101,6 +101,7 @@
   {:initialized?     false
    :dark?            false
    :active-tab       :explorer ;; :explorer | :charts | :backtest
+   :sync-tab         nil       ;; one-shot programmatic tab sync (e.g. SPARCERO_TAB)
    :token            ""
    :show-token-box?  false
    :search-query     ""
@@ -273,6 +274,7 @@
              :initialized? true
              :dark? dark?
              :active-tab tab-kw
+             :sync-tab tab-kw
              :selected-inst inst-str
              :selected-mic mic-str
              :show-pipeline? pipe?
@@ -874,16 +876,22 @@
     (when (begin-root "Sparcero Market Data Workbench")
       (render-top-bar! st)
       (when (begin-tab-bar "main-tabs")
-        (let [cur (:active-tab st)]
-          (when (begin-tab-item "Explorer" (= cur :explorer))
-            (when (not= cur :explorer) (swap! app-state assoc :active-tab :explorer))
+        (let [cur  (:active-tab st)
+              sync (:sync-tab st)]
+          (when (begin-tab-item "Explorer" (= sync :explorer))
+            (when (and (nil? sync) (not= cur :explorer))
+              (swap! app-state assoc :active-tab :explorer))
             (end-tab-item))
-          (when (begin-tab-item "Charts" (= cur :charts))
-            (when (not= cur :charts) (swap! app-state assoc :active-tab :charts))
+          (when (begin-tab-item "Charts" (= sync :charts))
+            (when (and (nil? sync) (not= cur :charts))
+              (swap! app-state assoc :active-tab :charts))
             (end-tab-item))
-          (when (begin-tab-item "Backtest" (= cur :backtest))
-            (when (not= cur :backtest) (swap! app-state assoc :active-tab :backtest))
-            (end-tab-item)))
+          (when (begin-tab-item "Backtest" (= sync :backtest))
+            (when (and (nil? sync) (not= cur :backtest))
+              (swap! app-state assoc :active-tab :backtest))
+            (end-tab-item))
+          (when sync
+            (swap! app-state assoc :sync-tab nil)))
         (end-tab-bar))
       (let [st' @app-state]
         (case (:active-tab st')
