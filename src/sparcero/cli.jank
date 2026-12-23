@@ -7,6 +7,7 @@
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
+            [sparcero.core.scenarios :as sc]
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.venue :as venue]
             [sparcero.shell.cache :as cache]
@@ -18,13 +19,14 @@
   (cpp/std._Exit (int code)))
 
 ;; Imperative CLI shell (sparcero-cli.com).
-;; Subcommands: resolve, prices, sync, backtest.
+;; Subcommands: scenarios, resolve, prices, sync, backtest.
 ;; Works completely offline on validated sample data / snapshots when
 ;; SPARCERO_API_TOKEN is unset; switches seamlessly to live :net/http when set.
 
 (defn- usage []
   (println "Sparcero Market Data Workbench CLI")
   (println "Usage:")
+  (println "  sparcero-cli scenarios [--filter <substr>]")
   (println "  sparcero-cli resolve <isin|ticker|name> [--mic XETR] [--format table|edn]")
   (println "  sparcero-cli prices [--pairs XETR:DE0007164600,XAMS:NL0010273215] [--base EUR] [--format table|edn]")
   (println "  sparcero-cli sync [--watchlist watchlist.edn] [--cache-dir data/cache]")
@@ -316,6 +318,21 @@
          (exit! (if passed? 0 1))))
      outcome)))
 
+;; ---------- scenarios ----------
+
+(defn- cmd-scenarios [opts]
+  (let [flt     (:filter opts)
+        results (sc/run-catalog flt)
+        total   (count results)
+        ok?     (sc/report! results)
+        passed  (- total (count (sc/failures results)))]
+    (println (str "\nScenarios: " passed "/" total " passed"))
+    (cond
+      (zero? total) (do (println "Error: no scenarios matched filter" (pr-str flt))
+                        (exit! 2))
+      ok?           (exit! 0)
+      :else         (exit! 1))))
+
 (defn -main [& args]
   (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :help})
         token     (tx/getenv-str "SPARCERO_API_TOKEN")
@@ -324,10 +341,11 @@
       (or (nil? cmd) (= cmd "help") (= cmd "--help") (:help opts))
       (usage)
 
-      (= cmd "resolve")  (cmd-resolve pos opts token cache-dir)
-      (= cmd "prices")   (cmd-prices opts token cache-dir)
-      (= cmd "sync")     (cmd-sync opts token cache-dir)
-      (= cmd "backtest") (cmd-backtest opts token cache-dir)
+      (= cmd "scenarios") (cmd-scenarios opts)
+      (= cmd "resolve")   (cmd-resolve pos opts token cache-dir)
+      (= cmd "prices")    (cmd-prices opts token cache-dir)
+      (= cmd "sync")      (cmd-sync opts token cache-dir)
+      (= cmd "backtest")  (cmd-backtest opts token cache-dir)
 
       :else
       (do (println (str "Unknown command: " cmd))

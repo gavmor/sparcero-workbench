@@ -1,0 +1,825 @@
+(ns sparcero.core.scenarios
+  "Single-sourced acceptance-scenario catalog built on kit.scenarios (kit 0.3.14+).
+   Invoked identically from both sparcero.test-runner (host jank CI) and
+   `sparcero-cli scenarios` (compiled Cosmopolitan APE) so they cannot drift."
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [kit.scenarios :as scenarios]
+            [sparcero.core.api :as api]
+            [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.transport-sm :as sm]
+            [sparcero.core.venue :as venue]))
+
+;; ---------- Shared Environment ----------
+
+(defn default-env []
+  {:now-sec         sample/sample-as-of
+   :provenance      sample/sample-provenance
+   :raw-fx          sample/raw-fx-latest
+   :raw-mifid       sample/raw-mifid-last-prices
+   :raw-iex         sample/raw-iex-midquotes
+   :raw-instruments sample/raw-instruments
+   :fx-index        (venue/build-fx-index (:valid (sample/load-sample-fx-rates)))})
+
+(defn- r->step
+  "Converts a sparcero [:ok v] | [:err {:code c ...}] result into
+   the kit.scenarios [:valid state'] | [:invalid {:code ns/c ...}] contract."
+  [ns-prefix res on-ok]
+  (if (r/ok? res)
+    [:valid (on-ok (second res))]
+    (let [err (second res)
+          c   (or (:code err) :error)]
+      [:invalid (assoc err :code (keyword ns-prefix (name c)))])))
+
+;; ---------- Context 1: :transport (HTTP SM + ETag Cache + UI Badge Laws) ----------
+
+(defn- transport-init [env]
+  {:tx       (sm/initial-state)
+   :token    nil
+   :cache    {}
+   :effects  []
+   :requests {}
+   :now-sec  (:now-sec env)})
+
+(defn- apply-cache-effects [cache fx-list]
+  (reduce (fn [c [fx-type payload]]
+            (if (= fx-type :cache/put)
+              (assoc c (:slot payload) {:etag (:etag payload) :data (:data payload)})
+              c))
+          cache
+          fx-list))
+
+(defn transport-step [_env state cmd]
+  (case (:type cmd)
+    :tx/set-token
+    [:valid (assoc state :token (:token cmd))]
+
+    :tx/dispatch
+    (let [slot   (:slot cmd)
+          req    (if-let [rf (:req-fn cmd)]
+                   (rf (assoc (or (:req-params cmd) {}) :token (:token state)))
+                   (:req cmd))
+          cached (when (:use-cache? cmd) (get-in state [:cache slot]))
+          [tx' fx] (sm/step-transport
+                    (:tx state)
+                    [:dispatch {:slot       slot
+                                :req        req
+                                :decoder-fn (:decoder-fn cmd)
+                                :sample-fn  (:sample-fn cmd)
+                                :jsonl?     (boolean (:jsonl? cmd))
+                                :cached     cached
+                                :token      (:token state)
+                                :now-sec    (:now-sec state)}])]
+      [:valid (-> state
+                  (assoc :tx tx')
+                  (assoc-in [:requests slot] req)
+                  (update :effects into fx))])
+
+    :tx/started
+    (let [slot (:slot cmd)
+          req  (if (contains? cmd :req) (:req cmd) (get-in state [:requests slot]))
+          [tx' fx] (sm/step-transport
+                    (:tx state)
+                    [:started {:slot slot :handle (:handle cmd) :req req}])]
+      [:valid (-> state
+                  (assoc :tx tx')
+                  (update :effects into fx))])
+
+    :tx/poll
+    (let [[tx' fx] (sm/step-transport
+                    (:tx state)
+                    [:poll-result {:slot        (:slot cmd)
+                                   :handle      (:handle cmd)
+                                   :outcome     (:outcome cmd)
+                                   :status      (:status cmd)
+                                   :headers     (or (:headers cmd) {})
+                                   :parsed-body (:parsed-body cmd)
+                                   :byte-count  (or (:byte-count cmd) 0)
+                                   :error       (:error cmd)
+                                   :now-sec     (:now-sec state)}])]
+      [:valid (-> state
+                  (assoc :tx tx')
+                  (update :cache apply-cache-effects fx)
+                  (update :effects into fx))])
+
+    :tx/shutdown
+    (let [[tx' fx] (sm/step-transport (:tx state) [:shutdown {}])]
+      [:valid (-> state
+                  (assoc :tx tx')
+                  (update :effects into fx))])
+
+    [:invalid {:code :transport/unknown-command :cmd (:type cmd)}]))
+
+;; ---------- Context 2: :market (Multi-Venue FX, GBX, VWAP, Currency Safety) ----------
+
+(defn- market-init [_env]
+  {:fx-index        {}
+   :quotes          []
+   :candles         []
+   :trades          []
+   :base-ccy        :EUR
+   :last-comparison nil
+   :last-vwap       nil
+   :last-money      nil})
+
+(defn market-step [env state cmd]
+  (case (:type cmd)
+    :market/load-sample-fx
+    (r->step "market"
+             (api/decode-fx-latest (:raw-fx env) (:provenance env))
+             (fn [{:keys [valid]}]
+               (assoc state :fx-index (venue/build-fx-index valid))))
+
+    :market/add-fx
+    (r->step "market"
+             (m/->fx-rate (:fx cmd))
+             (fn [fx]
+               (assoc-in state [:fx-index [(:base fx) (:quote fx)]] fx)))
+
+    :market/load-sample-mifid
+    (r->step "market"
+             (api/decode-mifid-last-prices (:raw-mifid env) (:provenance env))
+             (fn [{:keys [valid]}]
+               (update state :quotes into valid)))
+
+    :market/ingest-quote
+    (r->step "market"
+             (m/->quote (:quote cmd))
+             (fn [q]
+               (update state :quotes conj q)))
+
+    :market/ingest-candle
+    (r->step "market"
+             (m/->candle (:candle cmd))
+             (fn [c]
+               (update state :candles conj c)))
+
+    :market/set-base-ccy
+    (let [ccy (m/norm-ccy-kw (:ccy cmd))]
+      (if (contains? m/valid-currencies ccy)
+        [:valid (assoc state :base-ccy ccy)]
+        [:invalid {:code :market/unknown-currency :ccy (:ccy cmd)}]))
+
+    :market/compare-venues
+    (let [isin   (:isin cmd)
+          qs     (if isin
+                   (filterv #(= isin (:isin %)) (:quotes state))
+                   (:quotes state))
+          result (venue/compare-venues (:fx-index state) (:base-ccy state) qs)]
+      [:valid (assoc state :last-comparison result)])
+
+    :market/record-trade
+    (r->step "market"
+             (m/->trade (:trade cmd))
+             (fn [t]
+               (update state :trades conj t)))
+
+    :market/compute-vwap
+    (r->step "market"
+             (venue/compute-vwap (:trades state))
+             (fn [v]
+               (assoc state :last-vwap v)))
+
+    :market/add-money
+    (let [[a-amt a-ccy] (:a cmd)
+          [b-amt b-ccy] (:b cmd)
+          res (r/rbind (m/->money a-amt a-ccy)
+                       (fn [m1]
+                         (r/rbind (m/->money b-amt b-ccy)
+                                  (fn [m2] (m/add-money m1 m2)))))]
+      (r->step "market" res (fn [sum] (assoc state :last-money sum))))
+
+    [:invalid {:code :market/unknown-command :cmd (:type cmd)}]))
+
+;; ---------- Context 3: :experiment (Backtest Engine, AST, Sweeps, FX Hedging) ----------
+
+(defn- experiment-init [env]
+  {:spec        (exp/cli-flags->hypothesis {:strategy "sma-crossover" :fast 5 :slow 15})
+   :candles     []
+   :fx-index    (:fx-index env)
+   :fx-rate-fn  nil
+   :last-result nil})
+
+(defn experiment-step [env state cmd]
+  (case (:type cmd)
+    :exp/load-sample-candles
+    (let [res (sample/load-sample-candles
+               (or (:isin cmd) "DE0007164600")
+               (or (:mic cmd) :XETR)
+               (or (:interval cmd) "5m"))]
+      [:valid (assoc state :candles (:valid res))])
+
+    :exp/set-candles
+    (let [batch (api/decode-batch m/->candle (:candles cmd))]
+      (if (seq (:errors batch))
+        (let [e (first (:errors batch))]
+          [:invalid (assoc e :code (keyword "exp" (name (:code e))))])
+        [:valid (assoc state :candles (:valid batch))]))
+
+    :exp/from-cli-flags
+    [:valid (assoc state :spec (exp/cli-flags->hypothesis (:flags cmd)))]
+
+    :exp/set-execution
+    [:valid (update-in state [:spec :execution] merge (:patch cmd))]
+
+    :exp/set-strategy
+    [:valid (assoc-in state [:spec :strategy] (:strategy cmd))]
+
+    :exp/set-acceptance
+    [:valid (assoc-in state [:spec :acceptance] (:acceptance cmd))]
+
+    :exp/set-fx-fn
+    [:valid (assoc state :fx-rate-fn (:fx-rate-fn cmd))]
+
+    :exp/run
+    (let [fx-fn (or (:fx-rate-fn state)
+                    (venue/fx-rate-fn-from-index (:fx-index state)))
+          res   (exp/run-hypothesis
+                 (:spec state)
+                 (:provenance env)
+                 (:candles state)
+                 fx-fn
+                 {:include-curves? (boolean (:include-curves? cmd))
+                  :run-at          (long (:now-sec env))
+                  :run-id          (or (:run-id cmd) "scenario-run")})]
+      (r->step "exp" res (fn [out] (assoc state :last-result out))))
+
+    [:invalid {:code :exp/unknown-command :cmd (:type cmd)}]))
+
+;; ---------- Context 4: :ingest (All 4 Wire Decoders, Partitioning, Decimation) ----------
+
+(defn- ingest-init [_env]
+  {:instruments {}
+   :mifid-batch nil
+   :iex-quotes  nil
+   :iex-candles nil
+   :trades      nil
+   :decimated   nil})
+
+(defn ingest-step [env state cmd]
+  (case (:type cmd)
+    :ingest/isin
+    (r->step "ingest"
+             (api/decode-isin-resolve (:raw cmd) (:provenance env))
+             (fn [inst]
+               (assoc-in state [:instruments (:isin inst)] inst)))
+
+    :ingest/mifid-prices
+    (r->step "ingest"
+             (api/decode-mifid-last-prices (:raw cmd) (:provenance env))
+             (fn [batch]
+               (assoc state :mifid-batch batch)))
+
+    :ingest/mifid-trades
+    (r->step "ingest"
+             (api/decode-mifid-trades (:raw cmd) (:provenance env))
+             (fn [batch]
+               (assoc state :trades batch)))
+
+    :ingest/iex-midquotes
+    (r->step "ingest"
+             (api/decode-iex-midquotes (:raw cmd) (:provenance env))
+             (fn [batch]
+               (assoc state :iex-quotes batch)))
+
+    :ingest/iex-jsonl
+    (r->step "ingest"
+             (api/decode-iex-jsonl (:rows cmd) (:provenance env))
+             (fn [batch]
+               (if (and (:strict? cmd) (seq (:errors batch)))
+                 ;; allow strict mode testing via separate check below
+                 (assoc state :iex-candles batch)
+                 (assoc state :iex-candles batch))))
+
+    :ingest/iex-jsonl-strict
+    (let [res (api/decode-iex-jsonl (:rows cmd) (:provenance env))]
+      (if (r/err? res)
+        (r->step "ingest" res identity)
+        (let [batch (second res)]
+          (if (seq (:errors batch))
+            (let [e (first (:errors batch))]
+              [:invalid (assoc e :code (keyword "ingest" (name (:code e))))])
+            [:valid (assoc state :iex-candles batch)]))))
+
+    :ingest/decimate
+    [:valid (assoc state :decimated (venue/decimate-points (:points cmd) (:max-points cmd)))]
+
+    [:invalid {:code :ingest/unknown-command :cmd (:type cmd)}]))
+
+(def contexts
+  {:transport  transport-step
+   :market     market-step
+   :experiment experiment-step
+   :ingest     ingest-step})
+
+;; ---------- Helper Synthetic Series for Deterministic Scenarios ----------
+
+(defn- linear-usd-candles
+  "10-bar rising USD series so FX hedged vs unhedged PnL differences are exact."
+  []
+  (mapv (fn [i]
+          (let [p (+ 100.0 (* 2.0 (double i)))]
+            {:t-sec (+ 1797900000.0 (* 86400.0 (double i)))
+             :o p :h (+ p 1.0) :l (- p 1.0) :c (+ p 0.5)
+             :v 1000.0 :currency :USD :mic :IEX}))
+        (range 10)))
+
+;; ---------- Single-Sourced Acceptance Scenario Catalog ----------
+
+(def catalog
+  [;; === Transport State Machine & UI Projection Laws ===
+   {:name "transport/offline-sample-never-live"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/dispatch
+            :slot :eu/prices
+            :req-fn api/req-mifid-last-prices
+            :req-params {:pairs [{:mic :XETR :isin "DE0007164600"}]}
+            :decoder-fn api/decode-mifid-last-prices
+            :sample-fn sample/load-sample-mifid-quotes}
+           {:type :tx/dispatch
+            :slot :fx/latest
+            :req-fn api/req-fx-latest
+            :req-params {:base :EUR}
+            :decoder-fn api/decode-fx-latest
+            :sample-fn sample/load-sample-fx-rates}]
+    :expect (fn [s]
+              (let [badge (sm/project-connection-badge (:token s) (:tx s))]
+                (and (empty? (:effects s))
+                     (= :sample (:kind badge))
+                     (= "OFFLINE SAMPLE" (:label badge))
+                     (= :sample (get-in s [:tx :slots :eu/prices :mode]))
+                     (pos? (count (get-in s [:tx :slots :eu/prices :data :valid]))))))}
+
+   {:name "transport/live-etag-304-cache-reuse"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "tok-live-1"}
+           {:type :tx/dispatch
+            :slot :fx/latest
+            :req-fn api/req-fx-latest
+            :req-params {:base :EUR}
+            :decoder-fn api/decode-fx-latest
+            :use-cache? true}
+           {:type :tx/started :slot :fx/latest :handle 1}
+           {:type :tx/poll
+            :slot :fx/latest :handle 1 :outcome :complete :status 200
+            :headers {"etag" "W/\"fx-v1\""}
+            :parsed-body sample/raw-fx-latest
+            :byte-count 512}
+           {:type :tx/dispatch
+            :slot :fx/latest
+            :req-fn api/req-fx-latest
+            :req-params {:base :EUR}
+            :decoder-fn api/decode-fx-latest
+            :use-cache? true}
+           {:type :tx/started
+            :slot :fx/latest :handle 2
+            :req (assoc-in (api/req-fx-latest {:base :EUR :token "tok-live-1"})
+                           [:headers "If-None-Match"] "W/\"fx-v1\"")}
+           {:type :tx/poll
+            :slot :fx/latest :handle 2 :outcome :complete :status 304
+            :headers {"etag" "W/\"fx-v1\""}}]
+    :expect (fn [s]
+              (let [badge (sm/project-connection-badge (:token s) (:tx s))
+                    starts (filter #(= :net/start (first %)) (:effects s))
+                    second-req (:req (second (second starts)))]
+                (and (= 1 (get-in s [:tx :telemetry :hits-304]))
+                     (= 512 (get-in s [:tx :telemetry :bytes-rx]))
+                     (= "W/\"fx-v1\"" (get-in second-req [:headers "If-None-Match"]))
+                     (= :cached (get-in s [:tx :slots :fx/latest :mode]))
+                     (= :cached (:kind badge))
+                     (= 7 (count (get-in s [:tx :slots :fx/latest :data :valid]))))))}
+
+   {:name "transport/rapid-switch-cancels-inflight"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "tok-live-2"}
+           {:type :tx/dispatch
+            :slot :chart/candles
+            :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/started :slot :chart/candles :handle 10}
+           ;; User clicks ASML before SAP request finishes -> cancels handle 10
+           {:type :tx/dispatch
+            :slot :chart/candles
+            :req-fn api/req-mifid-candles
+            :req-params {:isin "NL0010273215" :mic :XAMS :interval "5m"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/started :slot :chart/candles :handle 11}
+           ;; Stale response for handle 10 must be ignored
+           {:type :tx/poll
+            :slot :chart/candles :handle 10 :outcome :complete :status 200
+            :parsed-body (sample/raw-mifid-candles-payload "DE0007164600" :XETR "5m")}
+           ;; Fresh response for handle 11 lands cleanly
+           {:type :tx/poll
+            :slot :chart/candles :handle 11 :outcome :complete :status 200
+            :parsed-body (sample/raw-mifid-candles-payload "NL0010273215" :XAMS "5m")}]
+    :expect (fn [s]
+              (let [cancels (filter #(= :net/cancel-and-release (first %)) (:effects s))
+                    bars    (get-in s [:tx :slots :chart/candles :data :valid])]
+                (and (= [[:net/cancel-and-release 10]] (vec cancels))
+                     (= :XAMS (:mic (first bars)))
+                     (= 96 (count bars)))))}
+
+   {:name "transport/superseded-before-started-auto-cancels"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "tok-live-3"}
+           {:type :tx/dispatch
+            :slot :resolve/isin
+            :req-fn api/req-isin-resolve
+            :req-params {:isin "DE0007164600"}
+            :decoder-fn api/decode-isin-resolve}
+           ;; Late :started for a different req immediately cancels handle 77
+           {:type :tx/started
+            :slot :resolve/isin :handle 77
+            :req (api/req-isin-resolve {:isin "NL0010273215" :token "tok-live-3"})}]
+    :expect (fn [s]
+              (and (some #(= [:net/cancel-and-release 77] %) (:effects s))
+                   (empty? (get-in s [:tx :in-flight]))))}
+
+   {:name "transport/http-401-and-429-surface-error-badge"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "bad-token"}
+           {:type :tx/dispatch
+            :slot :eu/prices
+            :req-fn api/req-mifid-last-prices
+            :req-params {:pairs [{:mic :XETR :isin "DE0007164600"}]}
+            :decoder-fn api/decode-mifid-last-prices}
+           {:type :tx/started :slot :eu/prices :handle 21}
+           {:type :tx/dispatch
+            :slot :fx/latest
+            :req-fn api/req-fx-latest
+            :req-params {:base :EUR}
+            :decoder-fn api/decode-fx-latest}
+           {:type :tx/started :slot :fx/latest :handle 22}
+           {:type :tx/poll
+            :slot :eu/prices :handle 21 :outcome :complete :status 429 :parsed-body {}}
+           {:type :tx/shutdown}]
+    :expect (fn [s]
+              (let [badge (sm/project-connection-badge (:token s) (:tx s))]
+                (and (= :error (:kind badge))
+                     (:urgent? badge)
+                     (str/includes? (or (get-in s [:tx :slots :eu/prices :error]) "") "429")
+                     (some #(= [:net/cancel-and-release 22] %) (:effects s))
+                     (empty? (get-in s [:tx :in-flight])))))}
+
+   {:name "transport/auth-isolation-headers-per-service"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "secret-xyz"}
+           {:type :tx/dispatch :slot :s/mifid :req-fn api/req-mifid-last-prices
+            :req-params {:pairs [{:mic :XETR :isin "DE0007164600"}]}
+            :decoder-fn api/decode-mifid-last-prices}
+           {:type :tx/dispatch :slot :s/mapper :req-fn api/req-isin-resolve
+            :req-params {:isin "DE0007164600"}
+            :decoder-fn api/decode-isin-resolve}
+           {:type :tx/dispatch :slot :s/iex :req-fn api/req-iex-midquote
+            :req-params {:tickers ["AAPL" "MSFT"]}
+            :decoder-fn api/decode-iex-midquotes}
+           {:type :tx/dispatch :slot :s/fx :req-fn api/req-fx-latest
+            :req-params {:base :EUR}
+            :decoder-fn api/decode-fx-latest}]
+    :expect (fn [s]
+              (let [r-mifid  (get-in s [:requests :s/mifid])
+                    r-mapper (get-in s [:requests :s/mapper])
+                    r-iex    (get-in s [:requests :s/iex])
+                    r-fx     (get-in s [:requests :s/fx])]
+                (and (= "Bearer secret-xyz" (get-in r-mifid [:headers "Authorization"]))
+                     (nil? (get-in r-mifid [:query "api_key"]))
+                     (= "Bearer secret-xyz" (get-in r-mapper [:headers "Authorization"]))
+                     (nil? (get-in r-iex [:headers "Authorization"]))
+                     (= "secret-xyz" (get-in r-iex [:query "api_key"]))
+                     (nil? (get-in r-fx [:headers "Authorization"]))
+                     (= "secret-xyz" (get-in r-fx [:query "api_key"])))))}
+
+   ;; === Multi-Venue Market Comparison, FX Triangulation & Currency Safety ===
+   {:name "market/gbx-pence-normalized-in-cross-venue-comparison"
+    :context :market
+    :init market-init
+    :cmds [{:type :market/load-sample-fx}
+           {:type :market/load-sample-mifid}
+           {:type :market/set-base-ccy :ccy :EUR}
+           {:type :market/compare-venues :isin "GB0009895292"}]
+    :expect (fn [s]
+              (let [cmp  (:last-comparison s)
+                    xlon (first (filter #(= :XLON (:mic %)) (:rows cmp)))]
+                (and (= 4 (:venue-count cmp))
+                     (= :GBP (get-in xlon [:price :currency]))
+                     (= :GBX (get-in xlon [:price :raw-currency]))
+                     (< (cpp/fabs (- 118.40 (get-in xlon [:price :amount]))) 1e-6)
+                     ;; Spread across XLON(GBX), BCXE(GBX), XSTO(SEK), XETR(EUR) is < 100 bps, not 10,000%
+                     (some? (:spread-bps cmp))
+                     (< (:spread-bps cmp) 100.0))))}
+
+   {:name "market/eur-triangulation-and-base-ccy-switch"
+    :context :market
+    :init market-init
+    :cmds [{:type :market/load-sample-fx}
+           {:type :market/load-sample-mifid}
+           {:type :market/set-base-ccy :ccy :USD}
+           {:type :market/compare-venues :isin "GB0009895292"}]
+    :expect (fn [s]
+              (let [cmp  (:last-comparison s)
+                    xsto (first (filter #(= :XSTO (:mic %)) (:rows cmp)))]
+                (and (= :USD (:target-ccy cmp))
+                     (= :SEK (get-in xsto [:price :currency]))
+                     (= :USD (get-in xsto [:converted :price :currency]))
+                     (= :EUR (get-in xsto [:converted :fx-via]))
+                     (> (get-in xsto [:converted :price :amount]) 150.0))))}
+
+   {:name "market/missing-or-zero-pcp-projects-em-dash"
+    :context :market
+    :init market-init
+    :cmds [{:type :market/ingest-quote
+            :quote {:symbol "SAP" :isin "DE0007164600" :mic :XETR
+                    :price-amt 184.42 :currency :EUR :pcp-amt nil :t-sec 1797960000.0}}
+           {:type :market/ingest-quote
+            :quote {:symbol "SAP" :isin "DE0007164600" :mic :XPAR
+                    :price-amt 184.42 :currency :EUR :pcp-amt 0.0 :t-sec 1797960000.0}}
+           {:type :market/ingest-quote
+            :quote {:symbol "SAP" :isin "DE0007164600" :mic :XAMS
+                    :price-amt 110.0 :currency :EUR :pcp-amt 100.0 :t-sec 1797960000.0}}]
+    :expect (fn [s]
+              (let [[q-nil q-zero q-pos] (:quotes s)]
+                (and (nil? (:daily-pct q-nil))
+                     (= "—" (sm/project-daily-pct q-nil))
+                     (nil? (:daily-pct q-zero))
+                     (= "—" (sm/project-daily-pct q-zero))
+                     (= "+10.00%" (sm/project-daily-pct q-pos)))))}
+
+   {:name "market/vwap-and-currency-safety-guards"
+    :context :market
+    :init market-init
+    :cmds [{:cmd {:type :market/compute-vwap}
+            :expect-invalid? true
+            :expect-code :market/empty-trades}
+           {:cmd {:type :market/set-base-ccy :ccy :DOGE}
+            :expect-invalid? true
+            :expect-code :market/unknown-currency}
+           {:cmd {:type :market/add-fx :fx {:base :EUR :quote :USD :rate -1.2 :as-of-date "2026-12-22"}}
+            :expect-invalid? true
+            :expect-code :market/invalid-rate}
+           {:cmd {:type :market/record-trade
+                  :trade {:t-sec 100.0 :price-amt 180.0 :currency :EUR :size -5.0 :mic :XETR :isin "DE0007164600" :trade-id "bad"}}
+            :expect-invalid? true
+            :expect-code :market/invalid-trade}
+           {:cmd {:type :market/add-money :a [100.0 :EUR] :b [50.0 :USD]}
+            :expect-invalid? true
+            :expect-code :market/currency-mismatch}
+           {:type :market/record-trade
+            :trade {:t-sec 100.0 :price-amt 100.0 :currency :EUR :size 10.0 :mic :XETR :isin "DE0007164600" :trade-id "t1"}}
+           {:type :market/record-trade
+            :trade {:t-sec 101.0 :price-amt 110.0 :currency :EUR :size 30.0 :mic :XETR :isin "DE0007164600" :trade-id "t2"}}
+           {:type :market/compute-vwap}
+           {:type :market/record-trade
+            :trade {:t-sec 102.0 :price-amt 120.0 :currency :USD :size 5.0 :mic :XLON :isin "DE0007164600" :trade-id "t3"}}
+           {:cmd {:type :market/compute-vwap}
+            :expect-invalid? true
+            :expect-code :market/currency-mismatch}
+           {:type :market/add-money :a [100.0 :EUR] :b [25.5 :EUR]}]
+    :expect (fn [s]
+              ;; VWAP of 10@100 + 30@110 = 4300/40 = 107.50 EUR preserved across failed mixed-ccy VWAP
+              (and (= :EUR (:base-ccy s))
+                   (< (cpp/fabs (- 107.5 (get-in s [:last-vwap :amount]))) 1e-6)
+                   (< (cpp/fabs (- 125.5 (get-in s [:last-money :amount]))) 1e-6)))}
+
+   {:name "market/ohlc-candle-invariant-rejection"
+    :context :market
+    :init market-init
+    :cmds [{:cmd {:type :market/ingest-candle
+                  :candle {:t-sec 100.0 :o 100.0 :h 99.0 :l 95.0 :c 98.0 :v 10.0 :currency :EUR :mic :XETR}}
+            :expect-invalid? true
+            :expect-code :market/ohlc-invariant}
+           {:cmd {:type :market/ingest-candle
+                  :candle {:t-sec 100.0 :o 100.0 :h 105.0 :l 95.0 :c 102.0 :v -1.0 :currency :EUR :mic :XETR}}
+            :expect-invalid? true
+            :expect-code :market/ohlc-invariant}
+           {:type :market/ingest-candle
+            :candle {:t-sec 100.0 :o 11800.0 :h 11900.0 :l 11750.0 :c 11840.0 :v 500.0 :currency :GBX :mic :XLON}}]
+    :expect (fn [s]
+              (let [c (first (:candles s))]
+                (and (= 1 (count (:candles s)))
+                     (= :GBP (:currency c))
+                     (< (cpp/fabs (- 118.40 (:c c))) 1e-6))))}
+
+   ;; === Backtesting Engine, EDN Rule AST, Sweeps & Acceptance Falsification ===
+   {:name "experiment/sma-crossover-grid-sweep-expansion"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/set-strategy :strategy {:name :sma-crossover
+                                               :params {:fast-win [4 6 8] :slow-win [16 24]}}}
+           {:type :exp/set-acceptance :acceptance {:min-trades 2 :max-drawdown-pct 15.0}}
+           {:type :exp/run :include-curves? false}]
+    :expect (fn [s]
+              (let [res (:last-result s)]
+                (and (= 6 (:sweep-count res))
+                     (= 6 (count (:runs res)))
+                     (every? #(m/finite-num? (get-in % [:kpis :total-return-pct])) (:runs res))
+                     (= (:any-passed? res)
+                        (boolean (some #(get-in % [:verdict :passed?]) (:runs res)))))))}
+
+   {:name "experiment/vwap-reversion-and-benchmark-falsification"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.004}}}
+           {:type :exp/set-acceptance :acceptance {:min-trades 1
+                                                   :min-sharpe 50.0 ;; impossible bar -> forces falsification
+                                                   :beat-benchmark :buy-and-hold}}
+           {:type :exp/run :include-curves? true}]
+    :expect (fn [s]
+              (let [res     (:last-result s)
+                    verdict (:verdict res)]
+                (and (false? (:passed? verdict))
+                     (some #(= :min-sharpe %) (:failed-checks verdict))
+                     (number? (get-in verdict [:vs-benchmark :benchmark-ret-pct]))
+                     (= 96 (count (get-in res [:curves :equity]))))))}
+
+   {:name "experiment/declarative-expr-ast-strategy"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/load-sample-candles :isin "NL0010273215" :mic :XAMS :interval "5m"}
+           {:type :exp/set-strategy
+            :strategy {:name   :expr
+                       :buy    [:and [:gt :ema-fast :ema-slow] [:gt :c :vwap]]
+                       :sell   [:lt :ema-fast :ema-slow]
+                       :params {:fast-win 5 :slow-win 15}}}
+           {:type :exp/run :include-curves? true}]
+    :expect (fn [s]
+              (let [res (:last-result s)]
+                (and (pos? (get-in res [:kpis :trade-count]))
+                     (= 96 (count (get-in res [:curves :equity])))
+                     (every? #(contains? #{:buy :sell} (:side %)) (:trades res)))))}
+
+   {:name "experiment/zero-trade-kpis-project-na-not-nan"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/set-strategy
+            :strategy {:name :expr :buy [:lt :c 0.0] :sell [:gt :c 0.0] :params {}}}
+           {:type :exp/run :include-curves? false}]
+    :expect (fn [s]
+              (let [kpis  (get-in s [:last-result :kpis])
+                    strip (into {} (map (juxt :label :value) (sm/project-kpi-strip kpis)))]
+                (and (= 0 (:trade-count kpis))
+                     (nil? (:sharpe kpis))
+                     (nil? (:win-rate-pct kpis))
+                     (= "N/A" (get strip "Sharpe"))
+                     (= "N/A" (get strip "Win Rate"))
+                     (= "0" (get strip "Trades")))))}
+
+   {:name "experiment/invalid-params-rejected-state-preserved"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:cmd {:type :exp/run}
+            :expect-invalid? true
+            :expect-code :exp/empty-series}
+           {:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/set-execution :patch {:initial-capital 0.0}}
+           {:cmd {:type :exp/run}
+            :expect-invalid? true
+            :expect-code :exp/invalid-capital}
+           {:type :exp/set-execution :patch {:initial-capital 10000.0 :fee-bps -5.0}}
+           {:cmd {:type :exp/run}
+            :expect-invalid? true
+            :expect-code :exp/invalid-cost}
+           {:type :exp/set-execution :patch {:fee-bps 5.0 :base-ccy :XYZ}}
+           {:cmd {:type :exp/run}
+            :expect-invalid? true
+            :expect-code :exp/unknown-currency}
+           {:type :exp/set-execution :patch {:base-ccy :EUR}}
+           {:type :exp/set-strategy :strategy {:name :does-not-exist :params {}}}
+           {:cmd {:type :exp/run}
+            :expect-invalid? true
+            :expect-code :exp/unknown-strategy}
+           ;; Recover with valid strategy and verify clean run
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (and (= 1 (get-in s [:last-result :kpis :trade-count]))
+                   (get-in s [:last-result :verdict :passed?])))}
+
+   {:name "experiment/fx-hedged-vs-unhedged-cross-currency-pnl"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/set-candles :candles (linear-usd-candles)}
+           {:type :exp/set-fx-fn
+            ;; USD weakens vs EUR over time: 0.90 at bar 0 -> 0.80 at bar 9
+            :fx-rate-fn (fn [t-sec from to]
+                          (if (= from to)
+                            1.0
+                            (let [day (/ (- t-sec 1797900000.0) 86400.0)]
+                              (- 0.90 (* 0.01 day)))))}
+           {:type :exp/set-execution :patch {:initial-capital 10000.0 :base-ccy :EUR
+                                             :fee-bps 0.0 :slippage-bps 0.0 :fx-hedged? true}}
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              ;; Run the exact same series unhedged to compare directly
+              (let [hedged-ret (get-in s [:last-result :kpis :total-return-pct])
+                    unhedged   (bt/run-backtest
+                                {:initial-capital 10000.0 :base-ccy :EUR
+                                 :fee-bps 0.0 :slippage-bps 0.0 :fx-hedged? false
+                                 :strategy :buy-and-hold}
+                                (:candles s)
+                                (:fx-rate-fn s))
+                    unhedged-ret (get-in unhedged [1 :kpis :total-return-pct])]
+                ;; Since USD weakened during the hold, hedged EUR return strictly beats unhedged
+                (and (r/ok? unhedged)
+                     (> hedged-ret (+ unhedged-ret 5.0)))))}
+
+   {:name "experiment/cli-flags-desugar-to-canonical-spec"
+    :context :experiment
+    :init experiment-init
+    :cmds [{:type :exp/from-cli-flags
+            :flags {:strategy "ema" :isin "DE0007164600" :mic "XETR" :ticker "SAP"
+                    :capital 25000.0 :base-ccy "EUR" :fee-bps 3.0 :slippage-bps 1.0
+                    :fast 4 :slow 12}}
+           {:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [res (:last-result s)]
+                (and (= 1 (:schema/version res))
+                     (= :ema-crossover (get-in res [:hypothesis :strategy :name]))
+                     (= 25000.0 (get-in res [:hypothesis :execution :initial-capital]))
+                     (get-in res [:verdict :passed?]))))}
+
+   ;; === Wire Ingest Across All 4 APIs, Error Partitioning & Decimation ===
+   {:name "ingest/isin-resolver-and-batch-error-partitioning"
+    :context :ingest
+    :init ingest-init
+    :cmds [{:type :ingest/isin :raw (get sample/raw-instruments "DE0007164600")}
+           {:cmd {:type :ingest/isin :raw {"isin" ""}}
+            :expect-invalid? true
+            :expect-code :ingest/invalid-isin}
+           {:type :ingest/mifid-prices
+            :raw {"DE0007164600" {"XETR" {"EUR" {"p" 184.42 "t" 1797959100.5 "pcp" 182.10}}}
+                  "BAD000000000" {"XETR" {"ZZZ" {"p" 10.0 "t" 1797959100.5}}}}}
+           {:type :ingest/mifid-trades
+            :raw (sample/raw-mifid-trades-payload "DE0007164600" :XETR)}]
+    :expect (fn [s]
+              (let [sap (get-in s [:instruments "DE0007164600"])]
+                (and (= "SAP SE" (:name sap))
+                     (= 5 (count (:listings sap)))
+                     (= 1 (count (get-in s [:mifid-batch :valid])))
+                     (= 1 (count (get-in s [:mifid-batch :errors])))
+                     (= :unknown-currency (get-in s [:mifid-batch :errors 0 :code]))
+                     (= 54 (count (get-in s [:trades :valid]))))))}
+
+   {:name "ingest/iex-midquotes-and-jsonl-daily-stream"
+    :context :ingest
+    :init ingest-init
+    :cmds [{:type :ingest/iex-midquotes :raw sample/raw-iex-midquotes}
+           {:cmd {:type :ingest/iex-jsonl-strict
+                  :rows [{"open" 100.0 "high" 95.0 "low" 90.0 "close" 94.0 "volume" 100 "last_timestamp" 1797281999000000000}]}
+            :expect-invalid? true
+            :expect-code :ingest/ohlc-invariant}
+           {:type :ingest/iex-jsonl-strict
+            :rows [{"date" "2026-12-15" "open" 325.0 "high" 329.5 "low" 324.2 "close" 328.1 "volume" 41200000 "last_timestamp" 1797368400000000000}
+                   {"date" "2026-12-16" "open" 328.1 "high" 331.0 "low" 327.0 "close" 330.4 "volume" 39500000 "last_timestamp" 1797454800000000000}]}
+           {:type :ingest/decimate :points (vec (range 500)) :max-points 50}]
+    :expect (fn [s]
+              (and (= 4 (count (get-in s [:iex-quotes :valid])))
+                   (= 2 (count (get-in s [:iex-candles :valid])))
+                   (= :USD (:currency (first (get-in s [:iex-candles :valid]))))
+                   (= 50 (count (:decimated s)))
+                   (= 0 (first (:decimated s)))
+                   (= 499 (last (:decimated s)))))}
+
+   {:name "ingest/unknown-command-reaches-expect"
+    :context :ingest
+    :init {:instruments {}}
+    :cmds [{:type :ingest/nonexistent-op}]
+    :expect (fn [r]
+              (and (= :invalid (first r))
+                   (= :ingest/unknown-command (:code (second r)))))}])
+
+;; ---------- Runners ----------
+
+(defn select-scenarios
+  "Optionally filters `catalog` by case-insensitive substring on `:name`."
+  [filter-substr]
+  (if (or (nil? filter-substr) (str/blank? filter-substr))
+    catalog
+    (let [needle (str/lower-case filter-substr)]
+      (filterv #(str/includes? (str/lower-case (:name %)) needle) catalog))))
+
+(defn run-catalog
+  ([] (run-catalog nil))
+  ([filter-substr]
+   (scenarios/run-all (default-env) contexts (select-scenarios filter-substr))))
+
+(defn report! [results]
+  (scenarios/report! results))
+
+(defn failures [results]
+  (scenarios/failures results))

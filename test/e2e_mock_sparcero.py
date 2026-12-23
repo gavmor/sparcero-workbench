@@ -142,6 +142,15 @@ def main():
         "SPARCERO_MOCK_BASE_URL": f"http://127.0.0.1:{port}",
     }
     try:
+        # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
+        p = run_cli(["scenarios"])
+        assert p.returncode == 0 and "21/21 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (21/21 passed)")
+
+        p = run_cli(["scenarios", "--filter", "transport"])
+        assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter transport (6/6 passed)")
+
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])
         assert p.returncode == 0 and "SAP SE" in p.stdout and "mode=sample" in p.stdout, p.stdout + p.stderr

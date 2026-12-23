@@ -12,13 +12,14 @@ Single-file portable Cosmopolitan APE CLI (`sparcero-cli.com`) and native Dear I
 When `SPARCERO_API_TOKEN` is unset, both binaries run in **OFFLINE SAMPLE** mode using realistic Sparcero-shaped wire fixtures routed through the exact same `sparcero.core.api` decoders and `sparcero.core.model` validators as live HTTPS.
 
 ```sh
-# 1. Run all 52 pure core / property / projection tests (host jank)
-jank --module-path src:test run-main sparcero.test-runner
+# 1. Run pure core tests + kit.scenarios acceptance suite (host jank)
+jank --module-path src:test:/path/to/cljn-cosmo/lib run-main sparcero.test-runner
 
 # 2. Build both fat APE binaries (x86_64 + aarch64)
 /path/to/cljn-cosmo/bin/build-app.sh .
 
 # 3. CLI commands (offline sample mode)
+sh ./target/sparcero-cli.com scenarios
 sh ./target/sparcero-cli.com resolve DE0007164600
 sh ./target/sparcero-cli.com prices --base EUR
 sh ./target/sparcero-cli.com backtest --spec hypotheses/sap-vwap-reversion.edn --out results/sap-vwap.edn

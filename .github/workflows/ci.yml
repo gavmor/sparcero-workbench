@@ -10,5 +10,5 @@ jobs:
     uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@feat/financial-plots-json
     with:
       kit-ref: feat/financial-plots-json
-      test-command: "$JANK_BIN --module-path src:test run-main sparcero.test-runner"
+      test-command: "$JANK_BIN --module-path src:test:$KIT_DIR/lib run-main sparcero.test-runner"
       artifact-name: sparcero-workbench-apes
