@@ -66,7 +66,7 @@ jobs:
         run: |
           chmod +x target/sparcero-cli.com target/sparcero-studio.com
           sh -c './target/sparcero-cli.com scenarios' | tee /tmp/sc.out
-          grep -q "21/21 passed" /tmp/sc.out
+          grep -q "22/22 passed" /tmp/sc.out
           sh -c './target/sparcero-cli.com resolve DE0007164600' | grep -q "SAP SE"
           sh -c './target/sparcero-cli.com prices --base EUR' | grep -q "GBX"
           sh -c './target/sparcero-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
@@ -91,7 +91,7 @@ jobs:
         run: |
           $sc = & .\target\sparcero-cli.com scenarios
           $sc
-          if (($sc -join "`n") -notmatch "21/21 passed") { throw "scenarios failed" }
+          if (($sc -join "`n") -notmatch "22/22 passed") { throw "scenarios failed" }
           $res = & .\target\sparcero-cli.com resolve DE0007164600
           $res
           if (($res -join "`n") -notmatch "SAP SE") { throw "resolve failed" }

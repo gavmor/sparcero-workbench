@@ -1,6 +1,7 @@
 (ns sparcero.studio
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
+            [kit.diag :as diag]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
             [sparcero.core.experiment :as exp]
@@ -39,6 +40,11 @@
                           ui.push_font_bold         push-font-bold
                           ui.pop_font               pop-font
                           ui.badge                  badge
+                          ui.tooltip                tooltip
+                          ui.open_popup             open-popup!
+                          ui.begin_popup_modal      begin-popup-modal
+                          ui.end_popup              end-popup
+                          ui.close_current_popup    close-current-popup!
                           ui.button                 button
                           ui.button_width           button-width
                           ui.button_colored         button-colored
@@ -253,6 +259,16 @@
           pipe?    (or (= "1" env-pipe) (= "true" env-pipe))
           files    (cache/list-edn-files "results")]
       (apply-theme! dark?)
+      (diag/watch-state! app-state
+                         (fn [s]
+                           {:tab    (:active-tab s)
+                            :inst   (:selected-inst s)
+                            :errors (mapv (juxt :slot :status :message)
+                                          (sm/project-error-entries (:tx s)))}))
+      (diag/milestone! "studio-init"
+                       {:mode (if (str/blank? env-tok) :sample :live)
+                        :tab  tab-kw
+                        :inst inst-str})
       (swap! app-state assoc
              :initialized? true
              :dark? dark?
@@ -304,7 +320,61 @@
                :bt-cache-key key-vec
                :bt-result    (r/reither (constantly nil) identity res))))))
 
-;; ---------- Top Status Bar ----------
+;; ---------- Top Status Bar & Expandable Error Modal ----------
+
+(def error-modal-title "Network Error Details")
+
+(defn- format-safe-query [q]
+  (when (seq q)
+    (str "?" (str/join "&" (map (fn [[k v]] (str k "=" v)) (sort-by first q))))))
+
+(defn- render-error-modal! [st]
+  (when (begin-popup-modal error-modal-title)
+    (let [errs (sm/project-error-entries (:tx st))]
+      (if (empty? errs)
+        (text "No active network errors.")
+        (do
+          (text-wrapped 0.45 0.48 0.52
+                        "One or more Sparcero API requests failed. Request URLs below exclude API tokens.")
+          (dummy 1.0 4.0)
+          (let [list-h (min 360.0 (+ 24.0 (* 122.0 (count errs))))]
+            (try
+              (begin-child-bordered "net-err-list" 640.0 list-h true)
+              (doseq [[idx {:keys [slot status code message service url query retry-after hint]}]
+                      (map-indexed vector errs)]
+                (when (pos? idx) (separator))
+                (push-font-bold)
+                (text-colored 0.80 0.25 0.18
+                              (str "Slot: " (name slot)
+                                   (when service (str " (" (name service) ")"))
+                                   (if status (str "  |  HTTP " status) (str "  |  " (name (or code :net-error))))))
+                (pop-font)
+                (text-wrapped 0.80 0.25 0.18 (str "Error: " message))
+                (when url
+                  (text-wrapped 0.45 0.48 0.52
+                                (str "Endpoint: " url (or (format-safe-query query) ""))))
+                (when retry-after
+                  (text-colored 0.72 0.46 0.14 (str "Retry-After: " retry-after "s")))
+                (when hint
+                  (text-wrapped 0.20 0.46 0.68 (str "Hint: " hint))))
+              (finally (end-child))))))
+      (dummy 1.0 4.0)
+      (text-colored 0.45 0.48 0.52
+                    "Tip: launch with KIT_DEBUG=1 for startup milestones, state notices, and UI breadcrumbs.")
+      (separator)
+      (when (button-colored "Retry All" 110.0 0.16 0.48 0.74)
+        (dispatch-all-data!)
+        (close-current-popup!))
+      (same-line)
+      (when (button-width "Dismiss Errors" 130.0)
+        (let [tx-atm (atom (:tx st))]
+          (tx/clear-errors! tx-atm cache-dir)
+          (swap! app-state assoc :tx @tx-atm))
+        (close-current-popup!))
+      (same-line)
+      (when (button-width "Close" 90.0)
+        (close-current-popup!)))
+    (end-popup)))
 
 (defn- render-top-bar! [st]
   (let [badge-info (sm/project-connection-badge (:token st) (:tx st))
@@ -316,12 +386,29 @@
     (same-line)
     (dummy 8.0 1.0)
     (same-line)
-    ;; Quiet subdued status pill unless urgent (FETCHING or ERROR)
-    (if (:urgent? badge-info)
-      (badge 0.80 0.25 0.18 (:label badge-info))
-      (if dark?
-        (badge 0.24 0.28 0.34 (:label badge-info))
-        (badge 0.82 0.84 0.87 (:label badge-info))))
+    ;; Quiet subdued status pill unless urgent; NET ERROR is clickable with hover tooltip + modal
+    (cond
+      (= :error (:kind badge-info))
+      (do
+        (when (button-colored (:label badge-info) 0.0 0.80 0.25 0.18)
+          (open-popup! error-modal-title))
+        (when-let [tip (sm/project-error-tooltip (:tx st))]
+          (tooltip tip)))
+
+      (:urgent? badge-info)
+      (do
+        (badge 0.80 0.25 0.18 (:label badge-info))
+        (when-let [tip (sm/project-error-tooltip (:tx st))]
+          (tooltip tip)))
+
+      :else
+      (do
+        (if dark?
+          (badge 0.24 0.28 0.34 (:label badge-info))
+          (badge 0.82 0.84 0.87 (:label badge-info)))
+        (when (= :sample (:kind badge-info))
+          (tooltip "Running on offline Sparcero fixtures. Set SPARCERO_API_TOKEN or click API Token for live data."))))
+    (render-error-modal! st)
     (same-line)
     (text-colored 0.45 0.48 0.52
                   (str "  304 hits: " (:hits-304 tel)

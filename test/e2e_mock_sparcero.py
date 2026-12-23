@@ -144,12 +144,12 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "21/21 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (21/21 passed)")
+        assert p.returncode == 0 and "22/22 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (22/22 passed)")
 
         p = run_cli(["scenarios", "--filter", "transport"])
-        assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios --filter transport (6/6 passed)")
+        assert p.returncode == 0 and "7/7 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter transport (7/7 passed)")
 
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])

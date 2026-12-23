@@ -106,6 +106,12 @@
                   (update :cache apply-cache-effects fx)
                   (update :effects into fx))])
 
+    :tx/clear-errors
+    (let [[tx' fx] (sm/step-transport (:tx state) [:clear-errors {}])]
+      [:valid (-> state
+                  (assoc :tx tx')
+                  (update :effects into fx))])
+
     :tx/shutdown
     (let [[tx' fx] (sm/step-transport (:tx state) [:shutdown {}])]
       [:valid (-> state
@@ -499,6 +505,41 @@
                      (= "secret-xyz" (get-in r-iex [:query "api_key"]))
                      (nil? (get-in r-fx [:headers "Authorization"]))
                      (= "secret-xyz" (get-in r-fx [:query "api_key"])))))}
+
+   {:name "transport/error-diagnostics-sanitized-and-dismissible"
+    :context :transport
+    :init transport-init
+    :cmds [{:type :tx/set-token :token "spk_top_secret_999"}
+           {:type :tx/dispatch :slot :fx/latest :req-fn api/req-fx-latest
+            :req-params {:base :EUR} :decoder-fn api/decode-fx-latest}
+           {:type :tx/started :slot :fx/latest :handle 31}
+           {:type :tx/dispatch :slot :eu/prices :req-fn api/req-mifid-last-prices
+            :req-params {:pairs [{:mic :XETR :isin "DE0007164600"}]}
+            :decoder-fn api/decode-mifid-last-prices}
+           {:type :tx/started :slot :eu/prices :handle 32}
+           {:type :tx/poll :slot :fx/latest :handle 31 :outcome :complete :status 401
+            :parsed-body {"error" "Invalid API token."}}
+           {:type :tx/poll :slot :eu/prices :handle 32 :outcome :complete :status 429
+            :headers {"retry-after" "60"} :parsed-body {}}]
+    :expect (fn [s]
+              (let [badge   (sm/project-connection-badge (:token s) (:tx s))
+                    entries (sm/project-error-entries (:tx s))
+                    tip     (sm/project-error-tooltip (:tx s))
+                    [tx2 _] (sm/step-transport (:tx s) [:clear-errors {}])
+                    badge2  (sm/project-connection-badge (:token s) tx2)]
+                (and (= :error (:kind badge))
+                     (= "NET ERROR (2)" (:label badge))
+                     (= 2 (count entries))
+                     (some #(and (= 429 (:status %)) (= "60" (:retry-after %))) entries)
+                     (some #(and (= 401 (:status %)) (str/includes? (:hint %) "SPARCERO_API_TOKEN")) entries)
+                     (string? tip)
+                     (str/includes? tip "click for full details")
+                     ;; Secret token MUST never leak into error details or tooltip
+                     (not (str/includes? (pr-str entries) "spk_top_secret_999"))
+                     (not (str/includes? tip "spk_top_secret_999"))
+                     ;; Dismissing clears errors cleanly
+                     (empty? (sm/project-error-entries tx2))
+                     (not= :error (:kind badge2)))))}
 
    ;; === Multi-Venue Market Comparison, FX Triangulation & Currency Safety ===
    {:name "market/gbx-pence-normalized-in-cross-venue-comparison"

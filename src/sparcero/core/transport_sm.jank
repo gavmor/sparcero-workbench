@@ -58,6 +58,48 @@
       ;; Superseded before :started arrived -> clean up immediately
       [state [[:net/cancel-and-release handle]]])))
 
+(defn- sanitize-req
+  "Strips secrets (api_key query param and all auth headers) before storing
+   request metadata for tooltips, modals, or KIT_DEBUG field logs."
+  [req]
+  (when (map? req)
+    {:service (:service req)
+     :url     (:url req)
+     :query   (dissoc (or (:query req) {}) "api_key")}))
+
+(defn- error-hint [status code]
+  (cond
+    (or (= status 401) (= status 403))
+    "Check SPARCERO_API_TOKEN (must be a valid bare spk_... key)."
+
+    (= status 429)
+    "Daily Sparcero API quota reached. Wait for Retry-After or UTC reset."
+
+    (or (= status 400) (= status 404))
+    "Endpoint rejected parameters or instrument/MIC combination."
+
+    (and (number? status) (>= status 500))
+    "Upstream Sparcero service error. Try Refresh in a moment."
+
+    (= code :invalid-payload)
+    "Response payload did not match expected schema for this slot."
+
+    :else
+    "Check connectivity or TLS CA bundle. Run with KIT_DEBUG=1 for logs."))
+
+(defn- make-error-detail [slot entry {:keys [message code status headers now-sec]}]
+  (let [safe (sanitize-req (:req entry))]
+    {:slot        slot
+     :message     (or message "Unknown network error")
+     :code        (or code :net-error)
+     :status      status
+     :service     (:service safe)
+     :url         (:url safe)
+     :query       (:query safe)
+     :retry-after (get headers "retry-after")
+     :at          now-sec
+     :hint        (error-hint status code)}))
+
 (defmethod step-transport :poll-result
   [state [_ {:keys [slot handle outcome status headers parsed-body byte-count error now-sec]}]]
   (let [entry (get-in state [:in-flight slot])]
@@ -87,17 +129,56 @@
                    (if etag
                      [[:cache/put {:slot slot :req (:req entry) :etag etag :data data}]]
                      [])])
-                [(assoc-in s1 [:slots slot :error] (get-in res [1 :msg]))
-                 []])))
+                (let [err-map (second res)
+                      msg     (or (:msg err-map) (str "HTTP " status))
+                      detail  (make-error-detail slot entry
+                                                 {:message msg
+                                                  :code    (:code err-map)
+                                                  :status  status
+                                                  :headers headers
+                                                  :now-sec now-sec})]
+                  [(-> s1
+                       (assoc-in [:slots slot :error] msg)
+                       (assoc-in [:slots slot :error-detail] detail))
+                   []]))))
 
           :error
-          [(assoc-in s1 [:slots slot :error] error) []]
+          (let [msg    (or error "Network request failed")
+                detail (make-error-detail slot entry
+                                          {:message msg
+                                           :code    :net-error
+                                           :status  nil
+                                           :headers {}
+                                           :now-sec now-sec})]
+            [(-> s1
+                 (assoc-in [:slots slot :error] msg)
+                 (assoc-in [:slots slot :error-detail] detail))
+             []])
 
           :canceled
           [s1 []]
 
           :invalid
-          [(assoc-in s1 [:slots slot :error] "Invalid HTTP handle") []])))))
+          (let [msg    "Invalid HTTP handle"
+                detail (make-error-detail slot entry
+                                          {:message msg
+                                           :code    :invalid-handle
+                                           :status  nil
+                                           :headers {}
+                                           :now-sec now-sec})]
+            [(-> s1
+                 (assoc-in [:slots slot :error] msg)
+                 (assoc-in [:slots slot :error-detail] detail))
+             []]))))))
+
+(defmethod step-transport :clear-errors
+  [state _]
+  [(update state :slots
+           (fn [slots]
+             (into {}
+                   (map (fn [[k v]] [k (dissoc v :error :error-detail)]))
+                   slots)))
+   []])
 
 (defmethod step-transport :shutdown
   [state _]
@@ -109,32 +190,75 @@
 
 ;; ---------- Pure UI Projection Invariants (asserted in projection_test.jank) ----------
 
+(defn project-error-entries
+  "Returns a deterministic sorted vector of structured error diagnostics for
+   every slot currently carrying an error. Never includes tokens or api_key."
+  [tx-state]
+  (->> (:slots tx-state)
+       (keep (fn [[slot info]]
+               (when-let [msg (:error info)]
+                 (or (:error-detail info)
+                     {:slot        slot
+                      :message     msg
+                      :code        :net-error
+                      :status      nil
+                      :service     nil
+                      :url         nil
+                      :query       {}
+                      :retry-after nil
+                      :at          nil
+                      :hint        (error-hint nil :net-error)}))))
+       (sort-by (comp str :slot))
+       vec))
+
+(defn project-error-tooltip
+  "Concise multi-line hover tooltip explaining why NET ERROR is displayed."
+  [tx-state]
+  (let [errs (project-error-entries tx-state)
+        n    (count errs)]
+    (when (pos? n)
+      (let [header (str "Network error on " n (if (= n 1) " slot" " slots")
+                        " (click for full details):")
+            lines  (map (fn [{:keys [slot status message]}]
+                          (str "- " (name slot)
+                               (when status (str " [HTTP " status "]"))
+                               ": " message))
+                        (take 5 errs))
+            more   (when (> n 5) [(str "  ... and " (- n 5) " more")])]
+        (str/join "\n" (concat [header] lines more))))))
+
 (defn project-connection-badge
   "Projects the Top Status Bar badge from token + transport state.
    Law 1: When token is absent/blank, NEVER projects :live."
   [token tx-state]
   (let [has-token? (and (string? token) (not (str/blank? token)))
         fetching?  (boolean (or (seq (:in-flight tx-state)) (seq (:pending tx-state))))
-        has-err?   (boolean (some :error (vals (:slots tx-state))))
+        err-count  (count (project-error-entries tx-state))
+        has-err?   (pos? err-count)
         modes      (set (keep :mode (vals (:slots tx-state))))]
     (cond
       fetching?
-      {:kind :fetching :label "FETCHING..." :urgent? true}
+      {:kind :fetching :label "FETCHING..." :urgent? true :error-count err-count}
 
       has-err?
-      {:kind :error :label "NET ERROR" :urgent? true}
+      {:kind        :error
+       :label       (if (> err-count 1)
+                      (str "NET ERROR (" err-count ")")
+                      "NET ERROR")
+       :urgent?     true
+       :error-count err-count}
 
       (not has-token?)
-      {:kind :sample :label "OFFLINE SAMPLE" :urgent? false}
+      {:kind :sample :label "OFFLINE SAMPLE" :urgent? false :error-count 0}
 
       (contains? modes :live)
-      {:kind :live :label "LIVE (15m delayed)" :urgent? false}
+      {:kind :live :label "LIVE (15m delayed)" :urgent? false :error-count 0}
 
       (contains? modes :cached)
-      {:kind :cached :label "CACHED" :urgent? false}
+      {:kind :cached :label "CACHED" :urgent? false :error-count 0}
 
       :else
-      {:kind :ready :label "LIVE READY" :urgent? false})))
+      {:kind :ready :label "LIVE READY" :urgent? false :error-count 0})))
 
 (defn project-daily-pct
   "Law 2: Missing or non-positive pcp yields '—' instead of 0.0% or Inf."

@@ -212,6 +212,10 @@
         (net-sleep-ms 15)
         (recur)))))
 
+(defn clear-errors! [state-atom cache-dir]
+  (run-effects! state-atom cache-dir
+                (apply-event! state-atom [:clear-errors {}])))
+
 (defn shutdown! [state-atom cache-dir]
   (run-effects! state-atom cache-dir
                 (apply-event! state-atom [:shutdown])))
