@@ -8,6 +8,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
 
   Background:
     Given the Sparcero domain validators normalize GBX pence to GBP at ingress
+    And validated candle collections enter the engine only as tagged ":sparcero/candle-series" values
     And all pure core behaviors are single-sourced in kit.scenarios for host jank and sparcero-cli.com
 
   # ============================================================================
@@ -25,10 +26,10 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
         | SEK      | 1         |
         | USD      | 4         |
       When I decode the MiFID II candles with currency mode "[:auto-dominant]"
-      Then decoding succeeds with 516 valid candles
+      Then decoding succeeds with a ":sparcero/candle-series" containing 516 valid candles
       And every decoded candle has currency "GBP"
       And the candles are sorted in ascending order by timestamp
-      And the batch metadata records selected currency "GBP"
+      And the series metadata records selected currency "GBP"
       And ":warnings" contains a ":dropped-series" entry listing 3 dropped series ("EUR": 2, "SEK": 1, "USD": 4)
 
     Scenario: Explicit currency mode overrides dominant-series auto-selection
@@ -37,7 +38,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
         | EUR      | 2         |
         | GBP      | 516       |
       When I decode the MiFID II candles with currency mode "[:explicit :EUR]"
-      Then decoding succeeds with 2 valid candles
+      Then decoding succeeds with a ":sparcero/candle-series" containing 2 valid candles
       And every decoded candle has currency "EUR"
       And ":warnings" contains a ":dropped-series" entry listing 1 dropped series ("GBP": 516)
 
@@ -189,7 +190,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       And "/tmp/fx.csv" exists with header "base,quote,rate,as_of_date,source,via"
 
   @O3 @cli @ingest
-  Rule: sparcero-cli backtest accepts user-supplied local CSV and JSONL candle files with accumulating validation
+  Rule: sparcero-cli backtest accepts user-supplied local CSV and JSONL candle files via shared schema and accumulating validation
 
     Scenario: Exported CSV round-trips losslessly into sparcero-cli backtest --csv
       Given I export sample SAP candles to "/tmp/sap.csv" via "sparcero-cli export candles --format csv --out /tmp/sap.csv"
@@ -207,7 +208,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       Given a local file "/tmp/bad.csv" where line 3 has high 95.0 < open 100.0 and line 5 has negative volume
       When I run "sparcero-cli backtest --strategy buy-and-hold --csv /tmp/bad.csv"
       Then the command exits with code 2
-      And zero partial candles are passed to the backtest engine
+      And zero ":sparcero/candle-series" is constructed or passed to the backtest engine
       And stderr or stdout reports accumulated diagnostics referencing both line 3 and line 5
 
   # ============================================================================
@@ -221,7 +222,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       Given MiFID II returns quotes for German Bund "DE0001102580" on venues "SINT" (85.78 EUR), "TGAT" (85.60 EUR), and "XDUS" (85.64 EUR)
       And the ISIN Mapper returns either bond metadata with nil equity ticker or HTTP 404
       When I look up "DE0001102580" in Explorer or run "sparcero-cli prices --isins DE0001102580 --base EUR"
-      Then the lookup produces a valid ":fixed-income" or ":venue-derived" instrument variant without requiring a preset equity ticker
+      Then the lookup produces a valid ":sparcero/instrument" with ":asset-class" of ":fixed-income" or ":venue-derived" without requiring a preset equity ticker
       And when Mapper returned 404, ":warnings" contains a ":venue-derived-isin" notice
       And all 3 venues ("SINT", "TGAT", "XDUS") render with their EUR prices and cross-venue spread in bps
       And Studio auto-selects an available venue MIC from the returned quotes instead of assuming "XETR"
