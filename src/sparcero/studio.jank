@@ -196,13 +196,40 @@
       (tx/tick! tx-atm cache-dir)
       (swap! app-state assoc :tx @tx-atm))))
 
+(defn- default-mic-for [isin]
+  (case isin
+    "NL0010273215" "XAMS"
+    "FR0000120271" "XPAR"
+    "GB0009895292" "XLON"
+    "XETR"))
+
 (defn- ensure-initialized! []
   (when-not (:initialized? @app-state)
-    (let [env-tok (or (tx/getenv-str "SPARCERO_API_TOKEN") "")
-          files   (cache/list-edn-files "results")]
-      (apply-theme! false)
+    (let [env-tok  (or (tx/getenv-str "SPARCERO_API_TOKEN") "")
+          env-tab  (tx/getenv-str "SPARCERO_TAB")
+          env-thm  (tx/getenv-str "SPARCERO_THEME")
+          env-inst (tx/getenv-str "SPARCERO_INST")
+          env-pipe (tx/getenv-str "SPARCERO_PIPELINE")
+          dark?    (= "dark" (when env-thm (str/lower-case env-thm)))
+          tab-kw   (case (when env-tab (str/lower-case env-tab))
+                     "charts"   :charts
+                     "backtest" :backtest
+                     :explorer)
+          inst-str (or (when (and env-inst (seq env-inst))
+                         (first (filter #(str/includes? (str/upper-case %) (str/upper-case env-inst))
+                                        (str/split instrument-options #","))))
+                       (:selected-inst @app-state))
+          mic-str  (default-mic-for (first (str/split inst-str #" ")))
+          pipe?    (or (= "1" env-pipe) (= "true" env-pipe))
+          files    (cache/list-edn-files "results")]
+      (apply-theme! dark?)
       (swap! app-state assoc
              :initialized? true
+             :dark? dark?
+             :active-tab tab-kw
+             :selected-inst inst-str
+             :selected-mic mic-str
+             :show-pipeline? pipe?
              :token env-tok
              :saved-files files)
       (dispatch-all-data!))))
@@ -294,12 +321,16 @@
 
 ;; ---------- Tab 1: Multi-Venue & ISIN Explorer ----------
 
+(defn- ui-dash [s]
+  (if (or (nil? s) (= s "—")) "-" s))
+
 (defn- render-explorer-tab! [st]
   (let [insts     (sample/load-sample-instruments)
         q-str     (str/upper-case (str/trim (:search-query st)))
         cur-isin  (selected-isin st)
         cur-inst  (or (first (filter #(= cur-isin (:isin %)) insts)) (first insts))
-        fx-idx    (current-fx-index st)
+        fx-rates  (or (get-in st [:tx :slots :fx :data :valid]) [])
+        fx-idx    (venue/build-fx-index fx-rates)
         base-ccy  (keyword (:base-ccy st))
         mq-slot   (get-in st [:tx :slots :mifid-quotes])
         iq-slot   (get-in st [:tx :slots :iex-quotes])
@@ -317,11 +348,7 @@
     (let [inst' (combo-search "Instrument" (:selected-inst st) instrument-options)]
       (when (not= inst' (:selected-inst st))
         (let [new-isin (first (str/split inst' #" "))
-              def-mic  (case new-isin
-                         "NL0010273215" "XAMS"
-                         "FR0000120271" "XPAR"
-                         "GB0009895292" "XLON"
-                         "XETR")]
+              def-mic  (default-mic-for new-isin)]
           (swap! app-state assoc :selected-inst inst' :selected-mic def-mic)
           (dispatch-all-data!))))
     (same-line)
@@ -335,28 +362,32 @@
       (when (not= sq' (:search-query st))
         (swap! app-state assoc :search-query sq')))
 
-    ;; Instrument identity strip
-    (separator-text (str (:name cur-inst) "  —  ISIN " (:isin cur-inst)
-                         "  |  FIGI " (or (:figi cur-inst) "—")
+    ;; Instrument identity strip (ASCII separator for B612 Latin glyph set)
+    (separator-text (str (:name cur-inst) "  |  ISIN " (:isin cur-inst)
+                         "  |  FIGI " (or (:figi cur-inst) "-")
                          (when-let [sp (:spread-bps cmp)]
                            (format "  |  Cross-Venue Spread: {:.1f} bps" (double sp)))))
 
-    ;; Split layout: EU/UK MiFID II table (left 64%) + US IEX Quotes (right 35%)
+    ;; 2x2 Cockpit layout showcasing all 4 Sparcero APIs:
+    ;; Top: EU/UK MiFID II Venues (left 64%) + US Equities IEX (right 35%)
+    ;; Bottom: ISIN Resolver Listings (left 64%) + Central-Bank FX Rates (right 35%)
     (let [avail-w (content-avail-x)
-          avail-h (max 220.0 (- (content-avail-y) 8.0))
+          avail-h (max 340.0 (- (content-avail-y) 8.0))
+          top-h   (* avail-h 0.52)
+          bot-h   (- avail-h top-h 8.0)
           left-w  (* avail-w 0.64)]
       (try
-        (begin-child-plain "eu-venues-pane" left-w avail-h false)
+        (begin-child-plain "eu-venues-pane" left-w top-h false)
         (push-font-bold)
         (text "EU & UK MiFID II Venues (15m delayed)")
         (pop-font)
-        (when (begin-table-ex "mifid-table" 7 (- avail-h 28.0))
-          (table-setup-col "MIC" 62.0)
+        (when (begin-table-ex "mifid-table" 7 (- top-h 28.0))
+          (table-setup-col "MIC" 58.0)
           (table-setup-col "ISIN" 122.0)
-          (table-setup-col "Native" 110.0)
-          (table-setup-col "Daily %" 76.0)
-          (table-setup-col (str "In " (:base-ccy st)) 95.0)
-          (table-setup-col "FX Date / Src" 120.0)
+          (table-setup-col "Native" 112.0)
+          (table-setup-col "Daily %" 74.0)
+          (table-setup-col (str "In " (:base-ccy st)) 96.0)
+          (table-setup-col "FX Date / Src" 135.0)
           (table-setup-col "Provenance" 0.0)
           (table-headers-row)
           (doseq [q (:rows cmp)]
@@ -365,16 +396,18 @@
                   pct  (:daily-pct q)]
               (table-next-row)
               (table-next-col) (text (name (:mic q)))
-              (table-next-col) (text (or (:isin q) "—"))
+              (table-next-col) (text (or (:isin q) "-"))
               (table-next-col) (text (str (format "{:.2f} {}" (double (:amount nat)) (name (:currency nat)))
-                                          (when (= :GBX (:raw-currency nat)) "*")))
+                                          (when (= :GBX (:raw-currency nat)) " (GBX)")))
               (table-next-col) (if (nil? pct)
-                                 (text "—")
+                                 (text "-")
                                  (if (>= pct 0.0)
-                                   (text-colored 0.12 0.56 0.28 (sm/project-daily-pct q))
-                                   (text-colored 0.78 0.18 0.18 (sm/project-daily-pct q))))
+                                   (text-colored 0.12 0.56 0.28 (ui-dash (sm/project-daily-pct q)))
+                                   (text-colored 0.78 0.18 0.18 (ui-dash (sm/project-daily-pct q)))))
               (table-next-col) (text (format "{:.2f} {}" (double (get-in conv [:price :amount])) (:base-ccy st)))
-              (table-next-col) (text (str (:fx-as-of conv) " " (:fx-source conv)))
+              (table-next-col) (text (if (= "identity" (:fx-source conv))
+                                       "1.0000 (native)"
+                                       (str (:fx-as-of conv) " " (:fx-source conv))))
               (table-next-col) (text (str (name (or (get-in q [:provenance :source]) :sample))
                                           "  t=" (long (:t-sec q))))))
           (end-table))
@@ -382,15 +415,15 @@
 
       (same-line)
       (try
-        (begin-child-plain "us-iex-pane" 0.0 avail-h false)
+        (begin-child-plain "us-iex-pane" 0.0 top-h false)
         (push-font-bold)
         (text "US Equities (IEX 15m delayed)")
         (pop-font)
-        (when (begin-table-ex "iex-table" 5 (- avail-h 28.0))
-          (table-setup-col "Ticker" 60.0)
-          (table-setup-col "Mid" 72.0)
-          (table-setup-col "Bid / Ask" 110.0)
-          (table-setup-col "Daily %" 70.0)
+        (when (begin-table-ex "iex-table" 5 (- top-h 28.0))
+          (table-setup-col "Ticker" 58.0)
+          (table-setup-col "Mid" 68.0)
+          (table-setup-col "Bid / Ask" 115.0)
+          (table-setup-col "Daily %" 68.0)
           (table-setup-col "Sess" 0.0)
           (table-headers-row)
           (doseq [q iex-qs]
@@ -402,13 +435,59 @@
                                        (format "{:.2f} / {:.2f}"
                                                (double (get-in q [:bid :amount]))
                                                (double (get-in q [:ask :amount])))
-                                       "—"))
+                                       "-"))
               (table-next-col) (if (nil? pct)
-                                 (text "—")
+                                 (text "-")
                                  (if (>= pct 0.0)
-                                   (text-colored 0.12 0.56 0.28 (sm/project-daily-pct q))
-                                   (text-colored 0.78 0.18 0.18 (sm/project-daily-pct q))))
+                                   (text-colored 0.12 0.56 0.28 (ui-dash (sm/project-daily-pct q)))
+                                   (text-colored 0.78 0.18 0.18 (ui-dash (sm/project-daily-pct q)))))
               (table-next-col) (text (name (:session q)))))
+          (end-table))
+        (finally (end-child)))
+
+      ;; Bottom row: ISIN Resolver Listings + Central-Bank FX Rates
+      (try
+        (begin-child-plain "isin-listings-pane" left-w bot-h false)
+        (push-font-bold)
+        (text (str "ISIN Resolver Listings (" (count (:listings cur-inst)) " venues for " (:isin cur-inst) ")"))
+        (pop-font)
+        (when (begin-table-ex "listings-table" 5 (- bot-h 28.0))
+          (table-setup-col "MIC" 70.0)
+          (table-setup-col "Ticker" 90.0)
+          (table-setup-col "Currency" 85.0)
+          (table-setup-col "Origin" 110.0)
+          (table-setup-col "Composite / Share-Class FIGI" 0.0)
+          (table-headers-row)
+          (doseq [l (:listings cur-inst)]
+            (table-next-row)
+            (table-next-col) (text (name (:mic l)))
+            (table-next-col) (text (:ticker l))
+            (table-next-col) (text (name (:currency l)))
+            (table-next-col) (text (or (:origin l) "-"))
+            (table-next-col) (text (str (or (:composite-figi cur-inst) "-")
+                                        " / " (or (:share-class-figi cur-inst) "-"))))
+          (end-table))
+        (finally (end-child)))
+
+      (same-line)
+      (try
+        (begin-child-plain "fx-rates-pane" 0.0 bot-h false)
+        (push-font-bold)
+        (text "Central-Bank FX Rates (Base EUR)")
+        (pop-font)
+        (when (begin-table-ex "fx-table" 4 (- bot-h 28.0))
+          (table-setup-col "Pair" 85.0)
+          (table-setup-col "Rate" 85.0)
+          (table-setup-col "As-Of" 100.0)
+          (table-setup-col "Source" 0.0)
+          (table-headers-row)
+          (doseq [fx (sort-by #(name (:quote %)) fx-rates)]
+            (table-next-row)
+            (table-next-col) (text (str (name (:base fx)) "/" (name (:quote fx))))
+            (table-next-col) (text (format "{:.4f}" (double (:rate fx))))
+            (table-next-col) (text (:as-of-date fx))
+            (table-next-col) (text (str (:source fx)
+                                        (when (:via fx) (str " (via " (name (:via fx)) ")")))))
           (end-table))
         (finally (end-child))))))
 
@@ -624,7 +703,7 @@
 
           (when (:show-pipeline? st)
             (try
-              (begin-child-bordered "pipeline-pane" 0.0 165.0 false)
+              (begin-child-bordered "pipeline-pane" 0.0 142.0 false)
               (render-pipeline-graph! st)
               (finally (end-child))))
 
@@ -635,11 +714,11 @@
           (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
             (named-series-push! "dd" t-sec v))
 
-          (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 210.0 "UTC Time" (:base-ccy st) true false)
+          (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 190.0 "UTC Time" (:base-ccy st) true false)
             (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
             (end-plot))
 
-          (when (begin-plot-axes "Drawdown (%)" -1.0 120.0 "UTC Time" "%" true false)
+          (when (begin-plot-axes "Drawdown (%)" -1.0 155.0 "UTC Time" "%" true false)
             (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
             (end-plot))
 
@@ -665,7 +744,7 @@
                                  (if (>= pnl 0.0)
                                    (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
                                    (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
-                                 (text "—")))
+                                 (text "-")))
             (end-table))))
       (finally (end-child)))))
 
