@@ -60,14 +60,14 @@ Three independent Test Cards were generated (`EXP-PM`, `EXP-QT`, `EXP-ENG`), cri
 
 Unselected experiments from this session plus queued experiments covering the remaining Top-Right (`S1`, `S2`, `S4`) and Bottom-Right (`S7`) assumptions from [assumptions-2x2.md](assumptions-2x2.md):
 
-| ID | Target | Experiment Name & Type | Status | Trigger / Prerequisite |
+| ID | Target | Experiment Name & Type | Status | Outcome / Trigger |
 |---|---|---|---|---|
-| **`EXP-1`** *(refined `EXP-ENG`)* | `S3` *(+ `S2`)* | Zero-Code Symmetric Two-Door Painted-Door Beta + Day-2/3 Artifact Reply *(Smoke Test)* | **Selected — Ready to Run** | Run first (7-day timebox). |
-| **`EXP-2`** | `S1` *(+ `S5`)* | Live Sparcero API Depth, Split-Adjustment, Survivorship & `429` Torture Audit + Single-Symbol Trade-Count Census *(Technical Spike, 2–4 hrs)* | **Queued — Can Run Immediately in Parallel** | Zero external user dependency; uses live `SPARCERO_API_TOKEN` read-only probes on `SAP`, `ASML`, `AZN`, `NVDA`, `AAPL`, and delisted ISINs. |
-| **`EXP-3`** | `S2`, `S3` | `HN #50987780` Comment Demand Coding *(Desk Research, 1 day, \$0)* | **Queued — Can Run Immediately in Parallel** | Zero external dependency; tags every HN comment by archetype & requested job. |
-| **`EXP-4`** *(from `EXP-QT`)* | `S3`, `S4` | Scoped Two-Door Concierge / "Encode Your Real Strategy" `:expr` Bake-Off *(Concierge / Wizard of Oz, 5–8 respondents)* | **Backlog (Stage 2)** | Trigger if `EXP-1` returns **Validated** (to test `S4` closed-AST retention) or **Uncertainty** (to unpack `S2` segmentation). |
-| **`EXP-5`** *(from `EXP-PM`)* | `S3` | Direct Binary Download Two-Door Smoke Test (`sparcero-studio.com` vs. `sparcero-cli.com`) | **Archived / Superseded by `EXP-1`** | Revisit only if `EXP-1` hits Super-Fail due to painted-door skepticism. |
-| **`EXP-6`** | `S7` | Pure-jank Cosmopolitan APE Throughput Micro-Benchmark (10k bars × 100 cells, 2,500 MC shuffles) *(Technical Spike, 2 hrs)* | **Backlog (Pre-Build 4)** | Trigger only if `EXP-1`, `EXP-2`, and `EXP-4` validate the Backtest roadmap. |
+| **`EXP-1`** *(refined `EXP-ENG`)* | `S3` *(+ `S2`)* | Zero-Code Symmetric Two-Door Painted-Door Beta + Day-2/3 Artifact Reply *(Smoke Test)* | **Dropped (Misfit for OSS CLI/GUI)** | Superseded by direct empirical checks (`EXP-2` + `EXP-3`); a SaaS painted-door email funnel does not fit an open-source `cljn-cosmo` repo. |
+| **`EXP-2`** | `S1` *(+ `S5`)* | Live Sparcero API Depth, Split-Adjustment, Survivorship & `429` Torture Audit *(Technical Spike)* | **Completed — See [`empirical-audit-s1-s3.md`](empirical-audit-s1-s3.md)** | **Mixed verdict:** US IEX 5m is 1-day only (`HTTP 400` on `from=`) and US IEX daily JSONL is 100% split-unadjusted (`NVDA -90%`, `CMG -98%`), though delisted tickers exist; EU/UK MiFID II has **15.5 months / 33,908 5m bars** + **50k req/day** + **live EU bonds**. |
+| **`EXP-3`** | `S2`, `S3` | `HN #50987780` Comment Demand Coding *(All 54 Comments)* | **Completed — See [`empirical-audit-s1-s3.md`](empirical-audit-s1-s3.md)** | **`S2` Invalidated (`0/54` US day-trading GUI requests).** Real HN demand: EU/UK bonds & derivatives, cross-venue EuroCTP-like coverage, microsecond trade tape + corrections, bulk/export pipes. |
+| **`EXP-4`** *(from `EXP-QT`)* | `S3`, `S4` | Scoped Two-Door Concierge / "Encode Your Real Strategy" `:expr` Bake-Off | **On Hold** | Revisit only if we build a broader backtest engine after fixing core hygiene & BYO CSV/JSONL import. |
+| **`EXP-5`** *(from `EXP-PM`)* | `S3` | Direct Binary Download Two-Door Smoke Test | **Archived** | Superseded by `EXP-2` / `EXP-3`. |
+| **`EXP-6`** | `S7` | Pure-jank Cosmopolitan APE Throughput Micro-Benchmark | **Backlog** | Relevant now that MiFID II returns up to 33,908 5m bars in one request. |
 
 ---
 
