@@ -5,7 +5,7 @@ How practitioner backtesting workflows from real trading podcasts were scanned, 
 > [!IMPORTANT]
 > **Roadmap Gate ([`docs/assumptions-2x2.md`](assumptions-2x2.md)):** Before starting Builds 1–6 or redesigning the Studio Backtest tab, our multi-persona **Assumptions** workshop placed all four highest-risk assumptions (`S3` Core JTBD, `S1` Free API depth/splits/survivorship, `S2` Persona validity, `S4` Closed-AST GUI retention) in the **Top-Right Quadrant (`Higher Risk × Know Little`)** and flagged a sequencing defect (`S5`: Build 5 Buying Power requires Build 6 multi-instrument). See [`assumptions-2x2.md`](assumptions-2x2.md) for the pre-Build-1 audit & research gates.
 
-Companion documents: [Podcast-Derived Backtesting Gaps (Gaps 1–19)](podcast-gaps.md) · [Assumptions 2×2 & Pre-Build Gates](assumptions-2x2.md).
+Companion documents: [Podcast-Derived Backtesting Gaps (Gaps 1–19)](podcast-gaps.md) · [Assumptions 2×2](assumptions-2x2.md) · [Lean Experiments (`EXP-1` & Tracker)](lean-experiments.md).
 Executable catalog: [`src/sparcero/core/podcast_scenarios.jank`](../src/sparcero/core/podcast_scenarios.jank) (run via `sparcero-cli scenarios --filter pod/` or `sparcero.test-runner`).
 
 ---
