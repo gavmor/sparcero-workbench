@@ -24,32 +24,32 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
         | GBP      | 516       |
         | SEK      | 1         |
         | USD      | 4         |
-      When I decode the MiFID II candles with no explicit currency filter
+      When I decode the MiFID II candles with currency mode "[:auto-dominant]"
       Then decoding succeeds with 516 valid candles
       And every decoded candle has currency "GBP"
       And the candles are sorted in ascending order by timestamp
       And the batch metadata records selected currency "GBP"
-      And the batch metadata records 3 dropped series ("EUR": 2, "SEK": 1, "USD": 4)
+      And ":warnings" contains a ":dropped-series" entry listing 3 dropped series ("EUR": 2, "SEK": 1, "USD": 4)
 
-    Scenario: Explicit currency filter overrides dominant-series auto-selection
+    Scenario: Explicit currency mode overrides dominant-series auto-selection
       Given a MiFID II /cgi/candles/ payload for "GB0009895292" on venue "XLON" containing:
         | currency | bar_count |
         | EUR      | 2         |
         | GBP      | 516       |
-      When I decode the MiFID II candles with explicit currency "EUR"
+      When I decode the MiFID II candles with currency mode "[:explicit :EUR]"
       Then decoding succeeds with 2 valid candles
       And every decoded candle has currency "EUR"
-      And the batch metadata records 1 dropped series ("GBP": 516)
+      And ":warnings" contains a ":dropped-series" entry listing 1 dropped series ("GBP": 516)
 
     Scenario: Equal bar-count tie across currencies resolves deterministically
       Given a MiFID II /cgi/candles/ payload on venue "XLON" with 10 "USD" bars and 10 "EUR" bars
-      When I decode the MiFID II candles with no explicit currency filter
+      When I decode the MiFID II candles with currency mode "[:auto-dominant]"
       Then decoding succeeds with 10 valid candles of currency "EUR"
 
-    Scenario: GBX sub-unit candle series normalizes to GBP before or during selection
-      Given a MiFID II /cgi/candles/ payload on venue "XLON" with 20 "GBX" bars around 11840.0
-      When I decode the MiFID II candles
-      Then decoding succeeds with 20 valid candles of currency "GBP" around 118.40
+    Scenario: GBX sub-unit candle series normalizes to GBP at ingress before currency grouping
+      Given a MiFID II /cgi/candles/ payload on venue "XLON" with 20 "GBX" bars around 11840.0 and 5 "GBP" bars around 118.40
+      When I decode the MiFID II candles with currency mode "[:auto-dominant]"
+      Then decoding succeeds with 25 valid candles merged into currency "GBP" around 118.40
 
   @O1 @mifid @range
   Rule: Range presets map cleanly to Sparcero MiFID II candle query parameters
@@ -71,7 +71,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       When the user selects range "30d"
       Then the transport dispatches a new ":candles" request with "range=30d"
       And any in-flight ":candles" request for "1d" is canceled
-      And ImPlot series buffers are re-uploaded only when the plot cache key changes, not every frame
+      And ImPlot series buffers are re-uploaded only via reactive state-watch notification on slice change, not every frame
 
   # ============================================================================
   # O2 — Core Backtest Math & Realism Hygiene (Closes Gap #1)
@@ -102,8 +102,15 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       When I run "buy-and-hold" with ":fill-timing :same-close" and 0 bps costs
       Then the entry fill price is 100.5 (bar 0 close)
 
+    Scenario: Backtest obeys no-look-ahead and position/fill conservation invariants
+      Given any valid multi-bar candle series with at least 2 bars
+      When I run a backtest with default ":next-open" fill timing
+      Then modifying bar t+1 never alters any signal emitted at bar <= t
+      And ":kpis :fill-count" >= ":kpis :trade-count" >= ":kpis :closed-trade-count"
+      And (":kpis :trade-count" - ":kpis :closed-trade-count") <= 1
+
   @O2 @backtest @vwap
-  Rule: Session VWAP resets on UTC calendar-day boundaries
+  Rule: Session VWAP resets on injected session-key boundaries via pure map-accum-xf steps
 
     Scenario: Multi-day intraday candles reset VWAP at the start of Day 2
       Given a 2-day 5m candle series:
@@ -146,15 +153,16 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
         | 2024-06-10 | 120.38  | 123.10  | 117.01  | 121.93  |
       When I run a backtest on the series
       Then the raw bar prices remain unmodified (bar 1 open is still 120.38)
-      And ":data-warnings" contains an entry with ":code :suspected-unadjusted-split"
-      And the warning records date "2024-06-10", prev-close 1208.42, open 120.38, and ratio ~0.100
+      And "(map :c candles-out)" remains identical to "(map :c candles-in)"
+      And ":warnings" contains an entry with ":code :suspected-unadjusted-split"
+      And the warning ":meta" records date "2024-06-10", prev-close 1208.42, open 120.38, and ratio ~0.100
       And sparcero-cli prints a visible "WARNING: suspected unadjusted split" notice
-      And Studio Backtest displays a non-blocking amber data-warning banner
+      And Studio Backtest displays a concise amber warning banner pointing to "--csv" / "--jsonl" for adjusted data
 
     Scenario: Normal 5% overnight market move does not trigger a split warning
       Given a daily candle series whose largest overnight jump is -5.0%
       When I run a backtest on the series
-      Then ":data-warnings" is empty
+      Then ":warnings" is empty
 
   # ============================================================================
   # O3 — CLI Export Pipe (CSV / JSONL) & BYO Local CSV / JSONL Ingest
@@ -181,7 +189,7 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       And "/tmp/fx.csv" exists with header "base,quote,rate,as_of_date,source,via"
 
   @O3 @cli @ingest
-  Rule: sparcero-cli backtest accepts user-supplied local CSV and JSONL candle files
+  Rule: sparcero-cli backtest accepts user-supplied local CSV and JSONL candle files with accumulating validation
 
     Scenario: Exported CSV round-trips losslessly into sparcero-cli backtest --csv
       Given I export sample SAP candles to "/tmp/sap.csv" via "sparcero-cli export candles --format csv --out /tmp/sap.csv"
@@ -193,13 +201,14 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       Given a local file "/tmp/nvda_adjusted.jsonl" with 20 split-adjusted daily USD OHLCV JSON lines
       When I run "sparcero-cli backtest --strategy buy-and-hold --jsonl /tmp/nvda_adjusted.jsonl"
       Then the command exits with code 0
-      And ":data-warnings" is empty
+      And ":warnings" is empty
 
-    Scenario: Malformed OHLC rows in BYO CSV are rejected with line-numbered diagnostics
-      Given a local file "/tmp/bad.csv" where line 3 has high 95.0 < open 100.0
+    Scenario: Malformed OHLC rows in BYO CSV are rejected with accumulated line-numbered diagnostics
+      Given a local file "/tmp/bad.csv" where line 3 has high 95.0 < open 100.0 and line 5 has negative volume
       When I run "sparcero-cli backtest --strategy buy-and-hold --csv /tmp/bad.csv"
       Then the command exits with code 2
-      And stderr or stdout reports an OHLC invariant error referencing line 3
+      And zero partial candles are passed to the backtest engine
+      And stderr or stdout reports accumulated diagnostics referencing both line 3 and line 5
 
   # ============================================================================
   # O4 — Arbitrary ISIN Lookup (EU Bonds, Derivatives & Structured Products)
@@ -212,17 +221,18 @@ Feature: Wave 1 — MiFID II Data Trust, Backtest Hygiene, CLI Data Pipe & Arbit
       Given MiFID II returns quotes for German Bund "DE0001102580" on venues "SINT" (85.78 EUR), "TGAT" (85.60 EUR), and "XDUS" (85.64 EUR)
       And the ISIN Mapper returns either bond metadata with nil equity ticker or HTTP 404
       When I look up "DE0001102580" in Explorer or run "sparcero-cli prices --isins DE0001102580 --base EUR"
-      Then the lookup succeeds without crashing or requiring a preset equity ticker
+      Then the lookup produces a valid ":fixed-income" or ":venue-derived" instrument variant without requiring a preset equity ticker
+      And when Mapper returned 404, ":warnings" contains a ":venue-derived-isin" notice
       And all 3 venues ("SINT", "TGAT", "XDUS") render with their EUR prices and cross-venue spread in bps
       And Studio auto-selects an available venue MIC from the returned quotes instead of assuming "XETR"
 
-    Scenario: Invalid ISIN syntax is rejected immediately before issuing HTTP requests
-      When the user submits "NOT-AN-ISIN" in Explorer's ISIN Lookup box or runs "sparcero-cli prices --isins NOT-AN-ISIN"
+    Scenario: Invalid ISIN syntax or check digit is rejected immediately before issuing HTTP requests
+      When the user submits "NOT-AN-ISIN" or a check-digit-invalid ISIN "DE0001102589" in Explorer's instrument selector or runs "sparcero-cli prices --isins DE0001102589"
       Then validation rejects the input with code ":invalid-isin"
       And zero outbound HTTP requests are dispatched
 
     Scenario: Arbitrary valid ISIN entered in Studio toolbar updates Explorer and Charts cleanly
       Given Studio is running in live mode with a valid token
-      When the user types "DE0001102580" into the toolbar ISIN input and clicks "Lookup"
+      When the user enters "DE0001102580" into the unified toolbar instrument selector
       Then the transport dispatches ":mifid-quotes" and ":resolve-isin" for "DE0001102580"
       And the Explorer header reflects "DE0001102580" with its live venue rows

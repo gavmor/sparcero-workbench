@@ -40,71 +40,84 @@ After synthesizing systematic day-trader podcasts into 19 capability gaps (`Buil
 
 ### Architectural Design for Wave 1 (`O1`–`O4`)
 
-All four changes preserve the **functional core / imperative shell** boundary and add **zero C++ FFI** dependencies to `cljn-cosmo`:
+All four changes preserve the **functional core / imperative shell** boundary, add **zero C++ FFI** dependencies to `cljn-cosmo`, and share three cross-cutting FP primitives across namespaces:
+- **Shared Ingress Transducer (`sparcero.core.model/candle-norm-xf`):** A source- and sink-independent transducer `(comp (map normalize-raw-candle) (map m/->candle))` so `O1` (HTTP MiFID payloads) and `O3` (local CSV/JSONL files) share one single-pass validation & `GBX` → `GBP` normalization core while plugging into different reducers (`currency-grouping` vs. applicative accumulating `r/validate-all`).
+- **Monoidal `:warnings` Envelope (`sparcero.core.result`):** All non-fatal advisories across `O1` (`:dropped-series`), `O2` (`:suspected-unadjusted-split`), and `O4` (`:venue-derived-isin`) use one uniform vector shape `:warnings [{:code <kw> :msg <str> :meta <map>}]` combined via vector concatenation (`into`). Fatal rejections (`O3` ingest errors, `O4` `:invalid-isin`) remain on `r/err` / `:errors`. One CLI warning printer and one Studio amber banner component render all `:warnings` uniformly.
+- **Data-Driven Dispatch Tables & Combinators:** Replace repeated conditionals and transducer boilerplate with shared data tables (`range-presets`, `export-schemas`, `fill-policies`), a `(defmulti serialize ...)` formatter (verified natively in `jank`), and a single `map-accum-xf` streaming combinator.
 
 #### `O1` — Multi-Day MiFID II Range Picker & Dominant-Currency Series Selection
 - **Wire / Decoder Contract (`sparcero.core.api/decode-mifid-candles`):**
-  - Accept optional opts `{:currency <kw>}` (default `nil` = auto-select dominant currency).
-  - Group incoming `series` by normalized currency (`GBX` → `GBP` after `m/->candle` or raw currency before normalization; retain raw provenance).
-  - When `:currency` is unset and multiple currency series exist on the requested venue, select the single series with the **largest valid candle count** (deterministic tie-break: alphabetical currency keyword), sort ascending by `:t-sec`, and attach `:selected-currency` + `:dropped-series [{:currency c :bar-count n} ...]` metadata to the batch result so stray currency prints are never interleaved silently.
-  - When `:currency` is explicitly provided, select only that currency series (returning `:valid []` + `:dropped-series` if absent).
-- **Range Selector (`sparcero.studio` & `sparcero.cli`):**
-  - Expose discrete range presets: `"1d"` (default on Charts for snappy 1-day tape overlay, or `"5d"`), `"5d"`, `"30d"`, `"90d"`, `"all"` (`from=2025-09-01`).
-  - Map `"1d"` → default/no range (or `range="1d"`), `"5d"`/`"30d"`/`"90d"` → `range=<preset>`, `"all"` → `from="2025-09-01"` on `api/req-mifid-candles`.
+  - Accept an explicit currency selection mode `:currency-mode` (`[:auto-dominant]` default, or `[:explicit <kw>]`) rather than overloading `nil`.
+  - Run incoming bars through the shared `m/candle-norm-xf` transducer **before** grouping into a currency-partitioning reducer so `GBX` → `GBP` conversion happens strictly at the ingress trust boundary (retaining raw currency in provenance) and `XLON` `GBX`/`GBP` prints merge into one `GBP` series in a single pass.
+  - Under `[:auto-dominant]`, select the single normalized series with the **largest valid candle count** (deterministic tie-break: alphabetical currency keyword), sort ascending by `:t-sec`, attach `:selected-currency`, and emit a `:dropped-series` entry on `:warnings` (`{:code :dropped-series :msg ... :meta {:dropped [{:currency c :bar-count n} ...]}}`) whenever non-empty series are discarded.
+  - Under `[:explicit ccy]`, select only that normalized currency series (returning `:valid []` + `:dropped-series` warning if absent).
+- **Range Selector (`sparcero.core.api`, `sparcero.studio`, `sparcero.cli`):**
+  - Define one canonical `range-presets` data table (`{"1d" {:range "1d"} "5d" {:range "5d"} "30d" {:range "30d"} "90d" {:range "90d"} "all" {:from "2025-09-01"}}`) shared by `api/req-mifid-candles`, `sparcero-cli` (`--range`), and `sparcero-studio` (zero duplicated preset branching).
   - Add `--range <1d|5d|30d|90d|all>` and `--currency <CCY>` flags to `sparcero-cli` (`backtest` and `export`).
 - **Studio Render Performance Hygiene (`sparcero.studio`):**
-  - Guard `ohlc-clear!/push!` and `named-series-clear!/push!` with a memoized `:plot-cache-key` (`[candles-identity fast-win slow-win trades-identity bt-cache-key]`) so 33,908-bar series upload **once per data/parameter change** rather than every 60Hz frame, and decimate OHLC display if needed while keeping full-resolution candles for backtesting.
+  - Replace per-frame `:plot-cache-key` checks in `draw-frame!` with a reactive **`add-watch`** observer on the relevant state slice (verified natively supported in `jank`) so `ohlc-clear!/push!` and `named-series-clear!/push!` run only when `(not= old-slice new-slice)`.
 
 #### `O2` — Core Backtest Math & Realism Hygiene
-- **1. Next-Bar Open Execution (Closes Gap #1):**
+- **1. Next-Bar Open Execution via Callback Dispatch (Closes Gap #1):**
   - Add `:fill-timing` to `:execution` defaulting to **`:next-open`** (`:same-close` retained as explicit opt-in for legacy reproducibility).
-  - In `step-bar`, carry `:pending-signal` (`nil | :buy | :sell`) in fold state. When `:fill-timing` is `:next-open`, a signal generated on bar $t$ executes at bar $t+1$'s `:o` (with slippage/fee bps applied). A signal firing on the final bar remains unfilled (no fabricated bar $N+1$).
+  - Factor execution timing out of `step-bar` via a `fill-policies` callback dispatch map (`{:next-open fill-next-open :same-close fill-same-close}`) so `step-bar` stays flat with no inline `if`/`case` fill-timing branches.
+  - Under `:next-open`, fold state carries `:pending-signal` (`nil | :buy | :sell`); a signal generated on bar $t$ executes at bar $t+1$'s `:o` (with slippage/fee bps applied), and a signal on the final bar remains unfilled (no fabricated bar $N+1$).
   - Flips `pod/bst-ep037-next-bar-open-no-lookahead` from asserting look-ahead (`100.5`) to asserting true next-bar open (`104.0`), closing **Gap #1** in `podcast_scenarios.jank` and `podcast-gaps.md`.
-- **2. Session-Resetting VWAP (`running-vwap-xf`):**
-  - Track the current UTC session date via `(m/epoch-sec->iso-date (:t-sec bar))`. Whenever the date changes, reset cumulative `cum-pv` and `cum-v` to `0.0` before accumulating the new bar's `(tp × v)`.
+- **2. Factor Stateful Indicators with `map-accum-xf` & Session-Resetting VWAP:**
+  - Extract a single `(map-accum-xf init step-fn)` transducer combinator (verified natively in `jank`) encapsulating the 3-arity transducer protocol (`[]`, `[acc]`, `[acc x]`) and `volatile!` cell once so no indicator manages mutable state inline.
+  - Express `running-sma-xf`, `running-ema-xf`, and `(running-vwap-xf session-key-fn)` (defaulting `session-key-fn` to `m/epoch-sec->iso-date`) as pure `[state bar] -> [next-state enriched-bar]` step functions (`sma-step` keeping the pure Clojure ring vector `{:buf [] :idx 0 :sum 0.0}` for zero-JVM ClojureNative portability, `ema-step`, and `vwap-step` resetting `cum-pv`/`cum-v` whenever `(session-key-fn (:t-sec bar))` changes). Every step function is directly unit-testable on plain data without `transduce`, while `(indicator-xf p)` still composes them into a single allocation-free pass.
 - **3. Timeframe-Aware Sharpe Annualization (`compute-kpis`):**
   - Infer median positive bar interval $\Delta t$ (seconds) across `candles`.
   - Compute annualization factor $A$:
     - If $\Delta t \ge 43200$ (daily or coarser): $A = 252.0$.
-    - If $0 < \Delta t < 43200$ (intraday): assume standard 8.5h EU / 6.5h US trading day → use `252.0 * (28800.0 / median-dt)` (or exact observed average bars-per-trading-day × `252.0` when multi-day, falling back to `252.0 * (28800.0 / median-dt)` on single-day series!). **Observed bars/day × 252** on multi-day series adapts automatically to XETR 8.5h vs. IEX 6.5h vs. 24h FX!
+    - If $0 < \Delta t < 43200$ (intraday): use **observed average bars-per-trading-day × `252.0`** on multi-day series, falling back to `252.0 * (28800.0 / median-dt)` on single-day series — adapting automatically to XETR 8.5h vs. IEX 6.5h vs. 24h FX.
   - Expose `:annualization-factor` in `:kpis` for full transparency.
 - **4. Round-Trip `:trade-count` vs. `:fill-count`:**
-  - Define `:fill-count` = total execution entries (`count trades`), `:closed-trade-count` = completed round-trips (`count (filter #(some? (:pnl %)) trades)`), and `:trade-count` = total positions opened (`count (filter #(= :buy (:side %)) trades)`) so a buy-and-hold has `trade-count = 1`, a single buy+sell round-trip has `trade-count = 1`, `closed-trade-count = 1`, `fill-count = 2` — eliminating 2× inflation of trade counts while keeping buy-and-hold = 1!
+  - Define `:fill-count` = total execution entries (`count trades`), `:closed-trade-count` = completed round-trips (`count (filter #(some? (:pnl %)) trades)`), and `:trade-count` = total positions opened (`count (filter #(= :buy (:side %)) trades)`) so a buy-and-hold has `trade-count = 1`, and a single buy+sell round-trip has `trade-count = 1`, `closed-trade-count = 1`, `fill-count = 2` — eliminating 2× inflation of trade counts while keeping buy-and-hold = 1.
 - **5. Unadjusted-Split Cliff Detector (`sparcero.core.backtest/detect-data-anomalies`):**
-  - Pure pre-backtest scan over consecutive candles: whenever consecutive closes/opens jump by `ratio <= 0.60` or `ratio >= 1.67` (`|o[t] / c[t-1] - 1| >= 0.40`, e.g., `2:1`, `4:1`, `10:1`, `50:1` splits), emit a structured warning:
-    `{:code :suspected-unadjusted-split :t-sec ... :date ... :prev-close ... :open ... :ratio ...}`.
-  - Never silently mutates raw prices. Surfaces warnings in `:data-warnings` on backtest results, prints a clear `WARNING:` banner in `sparcero-cli backtest`, and displays an amber warning banner in `sparcero-studio`'s Backtest tab.
+  - Pure pre-backtest scan over consecutive candles: whenever consecutive closes/opens jump by `ratio <= 0.60` or `ratio >= 1.67` (`|o[t] / c[t-1] - 1| >= 0.40`, e.g., `2:1`, `4:1`, `10:1`, `50:1` splits), emit a structured warning onto the unified `:warnings` vector:
+    `{:code :suspected-unadjusted-split :msg ... :meta {:t-sec ... :date ... :prev-close ... :open ... :ratio ...}}`.
+  - Never silently mutates raw prices. Rendered by the shared CLI warning printer and the shared Studio amber warning banner (with a concise hint pointing to `--csv` / `--jsonl` for adjusted data).
+- **6. Algebraic Laws (`backtest_experiment_test.jank` & `kit.scenarios`):**
+  - *No look-ahead:* Under `:next-open`, modifying bar $t+1$ never changes any signal emitted at bar $\le t$.
+  - *Position/fill conservation:* `:fill-count >= :trade-count >= :closed-trade-count`, with `(- :trade-count :closed-trade-count) <= 1` for single-position strategies.
+  - *Advisory-only split scan:* `(map :c candles-out) == (map :c candles-in)` whenever `:warnings` contains `:suspected-unadjusted-split`.
 
 #### `O3` — CLI Export Pipe (`csv` / `jsonl`) & BYO Local Data Ingest
-- **Pure Export Namespace (`sparcero.core.export`):**
-  - Pure serializers (`candles->csv`, `candles->jsonl`, `quotes->csv`, `quotes->jsonl`, `trades->csv`, `trades->jsonl`, `fx->csv`, `fx->jsonl`) producing RFC-4180 CSV with stable header columns (`t_sec,iso_utc,o,h,l,c,v,currency,mic`) and compact JSONL (one JSON object per line, no trailing garbage) so downstream Python (`pandas`/`polars`), DuckDB, ClickHouse, or AmiBroker can pipe stdout directly.
+- **Data-Driven Export Namespace (`sparcero.core.export`):**
+  - Collapse the 4×2 entity-by-format matrix into a declarative `export-schemas` map (`:candles`, `:prices`, `:trades`, `:fx` → `{:columns [...] :row-fn ...}`) paired with `(defmulti serialize (fn [fmt _columns _rows] fmt))` (`:csv` RFC-4180 + `:jsonl` compact one-object-per-line, verified in `jank`) and a single `(export-rows fmt entity-key rows)` entry point. Adding a new entity or format (e.g., `--format edn`) requires one map entry or `defmethod`.
+  - Stable CSV headers (e.g., `t_sec,iso_utc,o,h,l,c,v,currency,mic` for `:candles`; `base,quote,rate,as_of_date,source,via` for `:fx`) so downstream Python (`pandas`/`polars`), DuckDB, ClickHouse, or AmiBroker can pipe stdout directly.
   - CLI command: `sparcero-cli export <candles|prices|trades|fx> [--isin ...] [--mic ...] [--ticker ...] [--interval 5m] [--range 30d] [--format csv|jsonl] [--out <path>]`.
 - **Pure Local BYO Ingest (`sparcero.core.ingest`):**
-  - Pure parsers (`parse-csv-candles`, `parse-jsonl-candles`) accepting standard OHLCV columns (`t_sec` or `date`/`timestamp`, `o`/`open`, `h`/`high`, `l`/`low`, `c`/`close`, `v`/`volume`, optional `currency` defaulting to `--ccy` or `:USD`, optional `mic` defaulting to `:LOCAL`) and routing every row through `api/decode-batch m/->candle`!
-  - Strictly partitions invalid rows (`:valid` / `:errors`) and fails fast on empty/all-invalid files with exit code `2` and actionable line-number diagnostics.
+  - Extract generic `decode-batch` and applicative accumulating `validate-all` (`TraverseA` semantics) into `sparcero.core.result` (keeping a backwards-compatible alias in `sparcero.core.api` if needed) so `sparcero.core.ingest` and `sparcero.core.api` remain independent Anti-Corruption Layers.
+  - Pure parsers (`parse-csv-candles`, `parse-jsonl-candles`) accept standard OHLCV columns (`t_sec` or `date`/`timestamp`, `o`/`open`, `h`/`high`, `l`/`low`, `c`/`close`, `v`/`volume`, optional `currency` defaulting to `--ccy` or `:USD`, optional `mic` defaulting to `:LOCAL`) and feed rows through the shared `m/candle-norm-xf` transducer into `r/validate-all`.
+  - **Accumulating validation:** collects *all* line-numbered row errors in one pass and **rejects the entire file** with exit code `2` if the file is empty or `(seq :errors)` is non-empty (no silent row-dropping in backtests).
   - CLI flags on `sparcero-cli backtest`: `--csv <path>` and `--jsonl <path>` (plus optional `--ccy EUR|USD|GBP`).
 
 #### `O4` — Arbitrary ISIN Lookup (EU Bonds, Derivatives & Structured Products)
 - **Domain Model (`sparcero.core.model` & `sparcero.core.api`):**
-  - Allow `->instrument` and `decode-isin-resolve` to succeed cleanly when `resolved` lacks an equity `:ticker` or `:figi` (common for sovereign/corporate bonds and structured products), and allow MiFID `/cgi/last-prices-pc/` to render cross-venue quotes for any valid 12-character ISO-6166 ISIN even if `/mapper/api/1.0/isin/{ISIN}` returns `404` (graceful fallback synthetic instrument `{:isin isin :name isin :listings [...]}` derived from returned MiFID venues!).
-  - Validate ISO-6166 ISIN shape (`2 letters + 9 alphanumerics + 1 check digit`, case-insensitive trimmed) cleanly on user input.
+  - Model `Instrument` as a tagged union (`:asset-class :equity | :fixed-income | :venue-derived`) rather than a single record with nullable `:ticker`/`:figi` fields, so bond/derivative and `404`-fallback instruments are explicit variants. When synthesized via `:venue-derived` fallback (Mapper `404`), attach a `{:code :venue-derived-isin :msg ... :meta {:isin ... :venues [...]}}` notice to `:warnings`.
+  - Enforce both ISO-6166 shape (`2 letters + 9 alphanumerics + 1 check digit`) **and** check-digit verification inside a `m/->isin` smart constructor at the input boundary before any HTTP request is built.
 - **Studio Explorer & CLI (`sparcero.studio`, `sparcero.cli`):**
-  - Add an inline **ISIN Lookup** input box + `"Lookup"` button right in the Studio toolbar alongside the preset watchlist combo (supporting e.g. `DE0001102580` German Bund, `XS...` Eurobonds, or any EU equity ISIN).
-  - Auto-select the first available venue MIC returned by MiFID/Mapper when switching to an arbitrary ISIN (instead of assuming `XETR`), and support `sparcero-cli prices --isins DE0001102580` (already partially wired in `req-mifid-last-prices`!).
+  - Unify the preset watchlist combo and arbitrary ISIN input into a single searchable instrument selector in the Studio toolbar (supporting watchlist presets as well as arbitrary ISINs like `DE0001102580` or `XS...`), avoiding competing navigation controls.
+  - Auto-select the first available venue MIC returned by MiFID/Mapper when switching to an arbitrary ISIN (instead of assuming `XETR`), and support `sparcero-cli prices --isins DE0001102580`.
 
 ---
 
 ## 3. Now What? (Caveats, Refactoring & Future Work)
 
 ### Caveats to Watch
-- **Split detection is advisory, not auto-adjusting:** Detecting `ratio <= 0.60` flags `NVDA`/`AAPL`/`CMG` splits reliably, but cannot distinguish a genuine `-55%` biotech bankruptcy crash from a 2:1 split without corporate-action metadata. That is why we surface `:data-warnings` explicitly and give users BYO `--csv`/`--jsonl` ingest (`O3`) for adjusted vendor data rather than silently rewriting prices.
+- **Split detection is advisory, not auto-adjusting:** Detecting `ratio <= 0.60` flags `NVDA`/`AAPL`/`CMG` splits reliably, but cannot distinguish a genuine `-55%` biotech bankruptcy crash from a 2:1 split without corporate-action metadata. That is why we surface `:suspected-unadjusted-split` in `:warnings` explicitly and give users BYO `--csv`/`--jsonl` ingest (`O3`) for adjusted vendor data rather than silently rewriting prices.
 - **Changing default `:fill-timing` to `:next-open` and round-trip `:trade-count`:** Existing unit tests and scenarios in `backtest_experiment_test.jank` and `scenarios.jank` that assert exact fill counts or bar-0 close fills must be reviewed and explicitly migrated (or opt into `:fill-timing :same-close` where specifically testing legacy close-fill conservation).
-- **Large 33,908-bar payloads in Studio:** Memoizing plot uploads eliminates 60Hz overhead, and `ImPlot` handles 33k vertices comfortably on desktop OpenGL, but we should keep a sanity frame-time check in Xvfb smoke tests.
-- **UTC date rollover for session VWAP:** Works cleanly for EU/UK (`08:00–16:35 UTC`) and US (`13:30–20:00 UTC`) regular sessions without needing exchange timezone tables yet, though Asian/24h futures sessions crossing `00:00 UTC` would eventually need venue session calendars.
+- **Large 33,908-bar payloads in Studio:** Reactive `add-watch` plot uploads eliminate 60Hz overhead, and `ImPlot` handles 33k vertices comfortably on desktop OpenGL, but we should keep a sanity frame-time check in Xvfb smoke tests.
+- **UTC date rollover for session VWAP:** Defaulting `session-key-fn` to `m/epoch-sec->iso-date` works cleanly for EU/UK (`08:00–16:35 UTC`) and US (`13:30–20:00 UTC`) regular sessions without exchange timezone tables, while parameterization lets Asian/24h futures plug in venue session keys later without touching indicator math.
+- **Pure Clojure ring vector in `sma-step`:** Because `jank` has no JVM interop (`clojure.lang.PersistentQueue/EMPTY` is unavailable), `sma-step` retains the existing pure Clojure ring vector `{:buf [] :idx 0 :sum 0.0}` inside `map-accum-xf` for identical $O(1)$ amortized updates and 100% ClojureNative portability.
 
 ### Refactoring Enabled
-- Extracts clean pure namespaces `sparcero.core.export` and `sparcero.core.ingest` testable in host `jank` and `kit.scenarios` without touching filesystem or HTTP.
-- Removes wasteful per-frame `named-series-clear!/push!` re-uploads in `studio.jank`.
+- Extracts clean pure namespaces `sparcero.core.export` (data-driven schemas + `serialize` multimethod) and `sparcero.core.ingest` (shared `candle-norm-xf` + applicative `r/validate-all`), testable in host `jank` and `kit.scenarios` without touching filesystem or HTTP.
+- Eliminates repeated 3-arity transducer boilerplate across `running-sma-xf`, `running-ema-xf`, and `running-vwap-xf` via `map-accum-xf`, making every indicator step directly unit-testable.
+- Collapses warning rendering across CLI and Studio onto a single monoidal `:warnings` vector.
+- Removes wasteful per-frame `named-series-clear!/push!` re-uploads in `studio.jank` via `add-watch`.
 
 ### Next After Wave 1
 - **Wave 2 (`O5`):** Inspect live MiFID II `/cgi/transactions/` wire payloads for correction/cancellation fields and add `ImGuiListClipper` to `cljn-cosmo`'s `plot_bridge.hpp` for full-day 50k-print trade tapes.
