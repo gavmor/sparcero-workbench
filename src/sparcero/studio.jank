@@ -4,6 +4,7 @@
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
             [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]
@@ -120,6 +121,7 @@
    ;; Memoized backtest cache + plot upload tracking
    :bt-cache-key     nil
    :bt-result        nil
+   :trades-for-key   nil
    :saved-files      []
    :status-msg       ""
    ;; Pure transport state machine state
@@ -181,20 +183,48 @@
                    :sample-fn  #(sample/load-sample-candles isin mic intv)
                    :token      token
                    :cache-dir  cache-dir})
-    (tx/dispatch! tx-atm
-                  {:slot       :trades
-                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval "1m" :token token})
-                   :decoder-fn api/decode-mifid-trades
-                   :sample-fn  #(sample/load-sample-trades isin mic)
-                   :token      token
-                   :cache-dir  cache-dir})
-    (swap! app-state assoc :tx @tx-atm)))
+    (when (str/blank? token)
+      (tx/dispatch! tx-atm
+                    {:slot       :trades
+                     :req        (api/req-mifid-transactions {:isin isin :mic mic :date "2026-12-22" :token token})
+                     :decoder-fn api/decode-mifid-trades
+                     :jsonl?     true
+                     :sample-fn  #(sample/load-sample-trades isin mic)
+                     :token      token
+                     :cache-dir  cache-dir}))
+    (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
+
+(defn- maybe-dispatch-live-trades! []
+  (let [st      @app-state
+        token   (:token st)
+        candles (or (get-in st [:tx :slots :candles :data :valid]) [])]
+    (when (and (= :charts (:active-tab st))
+               (:show-trades? st)
+               (not (str/blank? token))
+               (seq candles))
+      (let [isin (selected-isin st)
+            mic  (keyword (:selected-mic st))
+            date (m/epoch-sec->iso-date (:t-sec (last candles)))
+            tkey [isin mic date token]]
+        (when (not= tkey (:trades-for-key st))
+          (let [tx-atm (atom (:tx st))]
+            (tx/dispatch! tx-atm
+                          {:slot            :trades
+                           :req             (api/req-mifid-transactions {:isin isin :mic mic :date date :token token})
+                           :decoder-fn      api/decode-mifid-trades
+                           :jsonl?          true
+                           :max-jsonl-lines 250
+                           :sample-fn       #(sample/load-sample-trades isin mic)
+                           :token           token
+                           :cache-dir       cache-dir})
+            (swap! app-state assoc :tx @tx-atm :trades-for-key tkey)))))))
 
 (defn- tick-transport! []
   (let [tx-atm (atom (:tx @app-state))]
     (when (seq (:in-flight @tx-atm))
       (tx/tick! tx-atm cache-dir)
-      (swap! app-state assoc :tx @tx-atm))))
+      (swap! app-state assoc :tx @tx-atm)))
+  (maybe-dispatch-live-trades!))
 
 (defn- default-mic-for [isin]
   (case isin

@@ -21,7 +21,7 @@
 (defmulti step-transport (fn [_state [event-type _]] event-type))
 
 (defmethod step-transport :dispatch
-  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? cached token now-sec timeout-ms]
+  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? max-jsonl-lines cached token now-sec timeout-ms]
              :or   {timeout-ms 15000}}]]
   (let [[cancel-fx s1] (cancel-slot-effects state slot)]
     (if (or (nil? token) (str/blank? token))
@@ -37,11 +37,12 @@
       (let [req' (cond-> req
                    (:etag cached) (assoc-in [:headers "If-None-Match"] (:etag cached)))]
         [(-> s1
-             (assoc-in [:pending slot] {:req        req'
-                                        :decoder-fn decoder-fn
-                                        :jsonl?     (boolean jsonl?)
-                                        :cached     cached
-                                        :started-at now-sec})
+             (assoc-in [:pending slot] {:req             req'
+                                        :decoder-fn      decoder-fn
+                                        :jsonl?          (boolean jsonl?)
+                                        :max-jsonl-lines max-jsonl-lines
+                                        :cached          cached
+                                        :started-at      now-sec})
              (assoc-in [:telemetry :mode] :live))
          (conj cancel-fx
                [:net/start {:slot slot :req req' :timeout-ms timeout-ms}])]))))

@@ -89,6 +89,13 @@
                      from (assoc "from" from)
                      to   (assoc "to" to)))))
 
+(def req-mifid-transactions
+  (make-endpoint :mifid "/cgi/transactions/"
+                 (fn [{:keys [isin mic date]}]
+                   (cond-> {"isin"           isin
+                            "operatingVenue" (if (keyword? mic) (name mic) mic)}
+                     date (assoc "date" date)))))
+
 (def req-iex-midquote
   (make-endpoint :iex "/midquote/latest"
                  (fn [{:keys [tickers]}]

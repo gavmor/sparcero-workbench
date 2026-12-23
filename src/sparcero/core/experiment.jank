@@ -67,7 +67,7 @@
                                     :mic    (if (keyword? mic) mic (keyword (or mic "XETR")))
                                     :ticker (or ticker "SAP")}
                        :interval   (or interval "5m")
-                       :data-mode  :sample}
+                       :data-mode  :auto}
      :execution       {:initial-capital (double (or capital 10000.0))
                        :base-ccy        (if (keyword? base-ccy) base-ccy (keyword (or base-ccy "EUR")))
                        :fee-bps         (double (or fee-bps 5.0))

@@ -84,11 +84,13 @@
                                      (normalize-quote-to-base fx-index target-ccy q)))
                         quotes))
         sorted-rows (vec (sort-by #(get-in % [:converted :price :amount]) rows))
+        isins (set (keep :isin sorted-rows))
+        same-inst? (<= (count isins) 1)
         lo (first sorted-rows)
         hi (last sorted-rows)
         lo-amt (when lo (get-in lo [:converted :price :amount]))
         hi-amt (when hi (get-in hi [:converted :price :amount]))
-        spread-bps (when (and lo-amt hi-amt (pos? lo-amt) (> (count sorted-rows) 1))
+        spread-bps (when (and same-inst? lo-amt hi-amt (pos? lo-amt) (> (count sorted-rows) 1))
                      (* 10000.0 (/ (- hi-amt lo-amt) lo-amt)))]
     {:target-ccy  (m/norm-ccy-kw target-ccy)
      :rows        sorted-rows

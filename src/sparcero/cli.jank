@@ -144,7 +144,9 @@
                                        (when (= :GBX (:raw-currency nat)) " (GBX)"))
                                   (sm/project-daily-pct q)
                                   (format "{:.2f} {}" (double (get-in conv [:price :amount])) (name base-ccy))
-                                  (str (:fx-as-of conv) " " (:fx-source conv))
+                                  (if (= "identity" (:fx-source conv))
+                                    "1.0000 (native)"
+                                    (str (:fx-as-of conv) " " (:fx-source conv)))
                                   (name (or (get-in q [:provenance :source]) (:mode mifid-slot)))]))
                              (:rows cmp)))))))))))
 

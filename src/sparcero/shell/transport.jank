@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [sparcero.core.result :as r]
             [sparcero.core.transport-sm :as sm]
+            [sparcero.core.venue :as venue]
             [sparcero.shell.cache :as cache])
   (:refer-global :rename {net.start            net-start
                           net.poll             net-poll
@@ -97,15 +98,26 @@
             {}
             (str/split-lines raw))))
 
-(defn parse-body [body jsonl?]
-  (let [edn-str (if jsonl? (jsonl-to-edn body) (json-to-edn body))
-        res     (cache/read-edn-safe edn-str)]
-    (if (r/ok? res)
-      (let [inner (second res)]
-        (if (r/ok? inner)
-          (second inner)
-          nil))
-      nil)))
+(defn- sample-jsonl-lines [body max-lines]
+  (if (and max-lines (pos? (long max-lines)))
+    (let [lines (filterv (comp not str/blank?) (str/split-lines body))]
+      (if (> (count lines) (long max-lines))
+        (str/join "\n" (venue/decimate-points lines (long max-lines)))
+        body))
+    body))
+
+(defn parse-body
+  ([body jsonl?] (parse-body body jsonl? nil))
+  ([body jsonl? max-jsonl-lines]
+   (let [src     (if jsonl? (sample-jsonl-lines body max-jsonl-lines) body)
+         edn-str (if jsonl? (jsonl-to-edn src) (json-to-edn src))
+         res     (cache/read-edn-safe edn-str)]
+     (if (r/ok? res)
+       (let [inner (second res)]
+         (if (r/ok? inner)
+           (second inner)
+           nil))
+       nil))))
 
 (defn- apply-event! [state-atom event]
   (let [fx-atom (atom [])]
@@ -159,7 +171,7 @@
   "Non-blocking per-frame / loop poll of all in-flight handles."
   [state-atom cache-dir]
   (let [now (now-epoch-sec)]
-    (doseq [[slot {:keys [handle jsonl?]}] (:in-flight @state-atom)]
+    (doseq [[slot {:keys [handle jsonl? max-jsonl-lines]}] (:in-flight @state-atom)]
       (let [outcome (decode-poll-code (net-poll handle))]
         (when (not= outcome :pending)
           (let [event
@@ -177,7 +189,7 @@
                           :status      status
                           :headers     headers
                           :parsed-body (when-not (or (= status 304) (= status 204))
-                                         (parse-body body jsonl?))
+                                         (parse-body body jsonl? max-jsonl-lines))
                           :byte-count  (count body)
                           :now-sec     now}])
 
