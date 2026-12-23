@@ -1,0 +1,141 @@
+name: release
+
+# Thin caller: the cljn-cosmo kit builds both APEs from app.edn
+# (reusable workflow reads :kit/version); smokes and release stay here.
+# Every green main publishes target/*.com + example EDN specs + SHA256SUMS.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@feat/financial-plots-json
+    with:
+      kit-ref: feat/financial-plots-json
+      artifact-name: sparcero-workbench-apes
+      test-command: |
+        "$JANK_BIN" --module-path src:test:$KIT_DIR/lib run-main sparcero.test-runner
+
+  smoke-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sparcero-workbench-apes, path: target }
+      - name: Install GUI smoke deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libx11-6 libxi6 libxcursor1 libgl1
+      - name: Smoke test
+        run: |
+          chmod +x target/sparcero-cli.com target/sparcero-studio.com
+          python3 test/e2e_mock_sparcero.py ./target/sparcero-cli.com .
+          KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 timeout 120 xvfb-run -a \
+            -s "-screen 0 1280x800x24" ./target/sparcero-studio.com \
+            | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+          # Fresh-dir regression: binary alone (no data/, results/, or hypotheses/)
+          # must boot cleanly in offline sample mode without crashing.
+          d=$(mktemp -d)
+          cp target/sparcero-studio.com "$d/"
+          (cd "$d" && KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=30 timeout 60 xvfb-run -a \
+            -s "-screen 0 1280x800x24" ./sparcero-studio.com) | tee /tmp/gui-bare.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui-bare.out
+          rm -rf "$d"
+          head -c 6 target/sparcero-cli.com | grep -q MZqFpD
+          head -c 6 target/sparcero-studio.com | grep -q MZqFpD
+
+  smoke-macos:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sparcero-workbench-apes, path: target }
+      - name: macOS smoke (CLI + studio GUI)
+        run: |
+          chmod +x target/sparcero-cli.com target/sparcero-studio.com
+          sh -c './target/sparcero-cli.com scenarios' | tee /tmp/sc.out
+          grep -q "21/21 passed" /tmp/sc.out
+          sh -c './target/sparcero-cli.com resolve DE0007164600' | grep -q "SAP SE"
+          sh -c './target/sparcero-cli.com prices --base EUR' | grep -q "GBX"
+          sh -c './target/sparcero-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
+          KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/sparcero-studio.com | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sparcero-workbench-apes, path: target }
+      - name: Mesa llvmpipe (runner GPU lacks WGL_ARB_pixel_format)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
+          7z x mesa.7z -omesa | Out-Null
+          Copy-Item mesa\x64\*.dll target\
+      - name: Windows smoke (CLI + studio GUI)
+        shell: pwsh
+        run: |
+          $sc = & .\target\sparcero-cli.com scenarios
+          $sc
+          if (($sc -join "`n") -notmatch "21/21 passed") { throw "scenarios failed" }
+          $res = & .\target\sparcero-cli.com resolve DE0007164600
+          $res
+          if (($res -join "`n") -notmatch "SAP SE") { throw "resolve failed" }
+          $px = & .\target\sparcero-cli.com prices --base EUR
+          $px
+          if (($px -join "`n") -notmatch "GBX") { throw "prices failed" }
+          $bt = & .\target\sparcero-cli.com backtest --strategy sma --fast 4 --slow 12
+          $bt
+          if (($bt -join "`n") -notmatch "PASS") { throw "backtest failed" }
+          $env:JANK_GUI_FRAMES = "60"
+          $env:KIT_SMOKE_COMBO = "1"
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $p = Start-Process -FilePath .\target\sparcero-studio.com -PassThru -NoNewWindow -RedirectStandardOutput gui.out
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "timed out" }
+          Get-Content gui.out
+          if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }
+          if ((Get-Content gui.out -Raw) -notmatch "gui: [0-9]+ frames") { throw "no frame report" }
+
+  release:
+    needs: [smoke-linux, smoke-macos, smoke-windows]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sparcero-workbench-apes, path: target }
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="main-${GITHUB_SHA::7}"
+          cd target
+          cp ../watchlist.edn ../hypotheses/sap-vwap-reversion.edn ../hypotheses/sap-sma-sweep.edn .
+          sha256sum sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn > SHA256SUMS
+          notes="APE binaries from ${GITHUB_SHA} (green main), built by cljn-cosmo kit from app.edn.
+
+          - \`sparcero-cli.com\`: headless CLI (scenarios, resolve, prices, sync, backtest)
+          - \`sparcero-studio.com\`: native Dear ImGui + ImPlot + imnodes workbench
+          - \`watchlist.edn\`, \`sap-vwap-reversion.edn\`, \`sap-sma-sweep.edn\`: starter specs
+
+          Fat APEs (x86_64 + aarch64), smoke-verified on Linux, macOS, and Windows."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --clobber
+          else
+            gh release create "$tag" sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --title "$tag" --notes "$notes" --target "$GITHUB_SHA"
+          fi
+          echo "released $tag" >> "$GITHUB_STEP_SUMMARY"
