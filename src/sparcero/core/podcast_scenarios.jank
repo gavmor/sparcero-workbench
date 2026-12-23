@@ -1,47 +1,78 @@
 (ns sparcero.core.podcast-scenarios
-  "Podcast-derived backtesting workflow acceptance test suite (kit.scenarios).
+  "Podcast-derived backtesting acceptance suite built on kit.scenarios.
 
-   Mirrors depthcrawl-manager's ADR-006 pattern: real practitioner methodologies
-   from trading podcasts (Better System Trader, Line Your Own Pockets, Chat With
-   Traders / SMB Playbook) are translated into executable end-to-end scenarios.
+   Follows the actual-play acceptance methodology:
+   - Every scenario captures ONE concrete moment from a verified podcast episode
+     (Line Your Own Pockets verbatim timestamped transcripts E103, E52, E74 +
+     Better System Trader Ep. 003, 037, 060, 061, Davey, Ehlers).
+   - Every scenario folds the app's REAL commands through the REAL :experiment,
+     :ingest, :transport, or :market step function (zero synthetic stub contexts).
+   - Candle series and parameters are explicitly labeled reconstructed fixtures
+     that reproduce the narrated mechanics.
+   - Missing capabilities are recorded as assertions of CURRENT behavior on the
+     real seam with a `;; GAP #N:` comment and `:gaps` metadata, so closing any
+     gap in sparcero.core.backtest or experiment flips its scenario deliberately.
 
-   Each scenario exercises the real sparcero.core.backtest / experiment engine
-   for capabilities that exist today, and pins every unimplemented practitioner
-   requirement as an explicit:
-
-     {:cmd {...} :expect-invalid? true :expect-code :gap/<capability>}
-
-   When a gap is later implemented, the scenario flips deliberately so we update
-   its assertions to verify the real behavior. See docs/backtesting-methodology.md
-   for full episode citations, gap matrix, and Backtest GUI redesign blueprint."
+   See docs/podcast-acceptance.md (mapping tables & GUI blueprint) and
+   docs/podcast-gaps.md (numbered Gaps 1-19)."
   (:include "cmath")
   (:require [sparcero.core.api :as api]
-            [sparcero.core.backtest :as bt]
-            [sparcero.core.experiment :as exp]
             [sparcero.core.model :as m]
-            [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
-            [sparcero.core.venue :as venue]))
+            [sparcero.core.transport-sm :as sm]))
 
-;; ---------- Helpers & Deterministic Synthetic Market Series ----------
+;; ---------- Reconstructed Deterministic Fixtures ----------
+;; (All series below are reconstructed fixtures reproducing narrated podcast
+;;  mechanics — never claimed to be the hosts' private broker trade logs.)
 
-(defn- r->step
-  [ns-prefix res on-ok]
-  (if (r/ok? res)
-    [:valid (on-ok (second res))]
-    (let [err (second res)
-          c   (or (:code err) :error)]
-      [:invalid (assoc err :code (keyword ns-prefix (name c)))])))
+(defn- mae-mfe-literal-candles
+  "Reconstructed fixture for Michael Nauss's literal E103 (04:33-06:04) example:
+   enter at 10.0, dip to 9.0 (MAE -1.0), run to 12.0 (MFE +2.0), exit at 11.0."
+  []
+  [{:t-sec 1797900000.0 :o 10.0 :h 10.2 :l  9.8 :c 10.0 :v 10000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900300.0 :o 10.0 :h 10.1 :l  9.0 :c  9.5 :v 12000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900600.0 :o  9.6 :h 12.0 :l  9.5 :c 10.8 :v 18000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900900.0 :o 10.9 :h 11.3 :l 10.7 :c 11.0 :v 15000.0 :currency :USD :mic :IEX}])
 
-(defn- gap
-  "Returns a canonical :invalid gap record for an unimplemented workflow capability."
-  [code source msg]
-  [:invalid {:code code :source source :msg msg}])
+(defn- two-day-intraday-candles
+  "Reconstructed 2-day intraday series (4 bars on day 1, 4 bars on day 2)
+   used to test naked timed/EOD flat-out across a session boundary."
+  []
+  (let [day1 1797843600.0 ;; 2026-12-21 09:00 UTC
+        day2 1797930000.0 ;; 2026-12-22 09:00 UTC
+        mk   (fn [t p] {:t-sec t :o p :h (+ p 0.5) :l (- p 0.5) :c (+ p 0.2)
+                        :v 5000.0 :currency :EUR :mic :XETR})]
+    [(mk (+ day1   0.0) 100.0)
+     (mk (+ day1 300.0) 101.0)
+     (mk (+ day1 600.0) 102.0)
+     (mk (+ day1 900.0) 102.5)
+     (mk (+ day2   0.0)  95.0)
+     (mk (+ day2 300.0)  95.5)
+     (mk (+ day2 600.0)  96.0)
+     (mk (+ day2 900.0)  96.5)]))
+
+(defn- next-open-gap-candles
+  "Reconstructed 4-bar series where bar 0 closes at 100.5 and bar 1 opens at 104.0
+   so same-bar close look-ahead (100.5) is unambiguously distinct from next-bar open (104.0)."
+  []
+  [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 104.0 :h 105.0 :l 103.5 :c 104.5 :v 12000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o 104.6 :h 106.0 :l 104.0 :c 105.5 :v 11000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o 105.6 :h 107.0 :l 105.0 :c 106.5 :v 13000.0 :currency :EUR :mic :XETR}])
+
+(defn- intraday-stop-shakeout-candles
+  "Reconstructed 5-bar series: entry at 100.0, bar 2 breaches -8% intraday (l=92.0)
+   before closing at 99.0, then recovers to 105.0 (Alvarez Ep. 037 intraday vs EOD stop)."
+  []
+  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 101.0 :l  99.0 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o  99.5 :h 100.0 :l  92.0 :c  99.0 :v 25000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o  99.5 :h 103.0 :l  99.0 :c 102.5 :v 15000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798245600.0 :o 102.5 :h 105.5 :l 102.0 :c 105.0 :v 14000.0 :currency :EUR :mic :XETR}])
 
 (defn- overnight-gap-down-candles
-  "Deterministic 12-day daily series: steady climb (bars 0..5) triggers long
-   entry, followed by an abrupt -12% overnight gap-down open on bar 6 (well
-   below any 3%-5% stop-loss) to test Alvarez Ep. 130 / Chan Ep. 012 gap fill."
+  "Reconstructed 12-day daily series: steady climb (bars 0..5) followed by an abrupt
+   -12% overnight gap-down open (93.28 vs prior close 106.0) on bar 6 (Alvarez Ep. 003/130)."
   []
   (let [prices [[100.0 101.0  99.5 100.5]
                 [100.6 102.0 100.2 101.5]
@@ -49,7 +80,6 @@
                 [102.9 104.5 102.5 104.0]
                 [104.1 105.8 103.8 105.2]
                 [105.3 106.5 104.8 106.0]
-                ;; Overnight -12% gap down: open 93.28 vs prior close 106.00
                 [ 93.28  94.50  91.80  92.50]
                 [ 92.60  93.80  91.50  93.10]
                 [ 93.20  94.40  92.80  94.00]
@@ -58,12 +88,32 @@
                 [ 95.60  96.80  95.00  96.20]]]
     (vec (map-indexed
           (fn [i [o h l c]]
-            {:t-sec    (+ 1797000000.0 (* 86400.0 (double i)))
+            {:t-sec (+ 1797000000.0 (* 86400.0 (double i)))
              :o o :h h :l l :c c :v 250000.0 :currency :EUR :mic :XETR})
           prices))))
 
+(defn- falling-bear-candles
+  "Reconstructed 6-bar downtrend (100 -> 90) to test short-side unavailability."
+  []
+  (mapv (fn [i]
+          (let [p (- 100.0 (* 2.0 (double i)))]
+            {:t-sec (+ 1797900000.0 (* 300.0 (double i)))
+             :o (+ p 0.5) :h (+ p 0.8) :l (- p 0.5) :c p
+             :v 8000.0 :currency :USD :mic :IEX}))
+        (range 6)))
+
+(defn- outlier-spike-candles
+  "Reconstructed 6-bar series where a single +40% outlier jump drives the return."
+  []
+  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 100.4 :l  99.6 :c 100.1 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o 100.2 :h 141.0 :l 100.0 :c 140.0 :v 90000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o 140.0 :h 140.5 :l 139.0 :c 139.5 :v 20000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798245600.0 :o 139.5 :h 140.0 :l 138.8 :c 139.0 :v 18000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798332000.0 :o 139.0 :h 139.6 :l 138.5 :c 139.2 :v 16000.0 :currency :EUR :mic :XETR}])
+
 (defn- rising-usd-candles
-  "10-bar rising USD series used to test cross-currency FX attribution."
+  "Reconstructed 10-bar rising USD series for FX-hedged vs spot attribution."
   []
   (mapv (fn [i]
           (let [p (+ 100.0 (* 2.0 (double i)))]
@@ -72,532 +122,477 @@
              :v 10000.0 :currency :USD :mic :IEX}))
         (range 10)))
 
-;; ---------- Context: :workflow (Practitioner Backtesting Workbench) ----------
+;; ---------- Single-Sourced 24-Scenario Catalog (Real App Contexts) ----------
 
-(defn workflow-init [env]
-  {:hypothesis-meta nil
-   :spec            (exp/cli-flags->hypothesis {:strategy "sma-crossover" :fast 5 :slow 15})
-   :candles         []
-   :fx-index        (:fx-index env)
-   :fx-rate-fn      nil
-   :baseline        nil
-   :variants        {}
-   :history         []})
+(defn build-catalog
+  "Constructs the 24 podcast-derived scenarios bound to the app's real
+   init functions (`{:experiment ... :ingest ... :transport ... :market ...}`)."
+  [{exp-init :experiment ing-init :ingest tx-init :transport}]
+  [;; === Line Your Own Pockets E103: Backtesting Without Stops? (46:59) ===
 
-(defn- execute-spec [env state spec include-curves? run-id]
-  (let [fx-fn (or (:fx-rate-fn state)
-                  (venue/fx-rate-fn-from-index (:fx-index state)))]
-    (exp/run-hypothesis spec
-                        (:provenance env)
-                        (:candles state)
-                        fx-fn
-                        {:include-curves? (boolean include-curves?)
-                         :run-at          (long (:now-sec env))
-                         :run-id          (or run-id "wf-run")})))
+   {:name      "pod/lyop-e103-naked-signal-timed-eod-exit"
+    :source    "LYoP E103 (01:46-02:53, 06:33) — Michael & Dave: naked signal smoke test with timed/EOD exit"
+    :status    :gap
+    :gaps      [{:id 7 :code :gap/timed-and-eod-flat-exit
+                 :summary "No timed bar-count exit or intraday EOD flat-out; open positions carry across days"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (two-day-intraday-candles)}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:eod-flat? true :max-hold-bars 3}}
+                {:type :exp/run}]
+    ;; GAP #7: step-bar ignores :eod-flat? and :max-hold-bars, holding indefinitely across day boundary
+    :expect    (fn [s]
+                 (let [trades (get-in s [:last-result :trades])]
+                   (and (= 1 (count trades))
+                        (= :buy (:side (first trades)))
+                        (not-any? #(= :sell (:side %)) trades))))}
 
-(defn workflow-step [env state cmd]
-  (case (:type cmd)
-    ;; --- Implemented Capabilities (backed by sparcero.core.backtest / experiment) ---
+   {:name      "pod/lyop-e103-mae-mfe-and-atr-normalization"
+    :source    "LYoP E103 (03:53-06:33, 15:10) — Dave & Michael: $10->$9->$12->$11 MAE/MFE normalized by ATR"
+    :status    :gap
+    :gaps      [{:id 2 :code :gap/mae-mfe-and-atr-normalization
+                 :summary "No ATR transducer and no per-trade :mae / :mfe / :atr-at-entry excursion tracking"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
+                {:type :exp/set-execution :patch {:base-ccy :USD :fee-bps 0.0 :slippage-bps 0.0}}
+                {:type :exp/set-strategy
+                 :strategy {:name :expr :buy [:lte :c 10.0] :sell [:gte :c 11.0] :params {}}}
+                {:type :exp/run}]
+    ;; GAP #2: trade profits on $10->$11 path, but :mae (-1.0), :mfe (+2.0), and :atr-at-entry are absent
+    :expect    (fn [s]
+                 (let [[entry exit] (get-in s [:last-result :trades])]
+                   (and (= :buy (:side entry))
+                        (= :sell (:side exit))
+                        (pos? (:pnl exit))
+                        (nil? (:mae exit))
+                        (nil? (:mfe exit))
+                        (nil? (:atr-at-entry entry)))))}
 
-    :wf/precommit-hypothesis
-    [:valid (assoc state
-                   :hypothesis-meta (select-keys cmd [:id :source :notes :setup-tag])
-                   :spec (cond-> (:spec state)
-                           (:id cmd)         (assoc :hypothesis/id (:id cmd))
-                           (:acceptance cmd) (assoc :acceptance (:acceptance cmd))))]
+   {:name      "pod/lyop-e103-phantom-stop-volatility-sizing"
+    :source    "LYoP E103 (11:39-16:33) — Dave: size by 1-ATR stop risk without enforcing stop during playout"
+    :status    :gap
+    :gaps      [{:id 6 :code :gap/risk-based-and-phantom-stop-sizing
+                 :summary "Only flat position-pct of cash exists; no 1R risk sizing or phantom-stop sizing mode"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
+                {:type :exp/set-execution :patch {:initial-capital 10000.0 :base-ccy :USD
+                                                  :fee-bps 0.0 :slippage-bps 0.0
+                                                  :sizing-mode :stop-risk :risk-pct 1.0
+                                                  :stop-atr 1.0 :enforce-stop? false}}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/run}]
+    ;; GAP #6: step-bar ignores :sizing-mode/:risk-pct and spends 100% of $10,000 cash instead of 1R risk budget
+    :expect    (fn [s]
+                 (let [entry (first (get-in s [:last-result :trades]))
+                       spent (* (:qty entry) (:price entry))]
+                   (< (cpp/fabs (- 10000.0 spent)) 1e-4)))}
 
-    :wf/load-sample
-    (let [res (sample/load-sample-candles
-               (or (:isin cmd) "DE0007164600")
-               (or (:mic cmd) :XETR)
-               (or (:interval cmd) "5m"))]
-      [:valid (assoc state :candles (:valid res))])
+   {:name      "pod/lyop-e103-mae-stop-sweep-shortcut"
+    :source    "LYoP E103 (22:35-24:53) — Dave: single-pass MAE stop-sweep report (Profit, % Stopped, Win Rate)"
+    :status    :gap
+    :gaps      [{:id 8 :code :gap/single-pass-mae-stop-sweep
+                 :summary "No post-run MAE stop-sweep report projecting Profit/%Stopped/WinRate vs stop distance"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/run}]
+    ;; GAP #8: baseline runs cleanly, but :mae-stop-sweep projection is not yet produced
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (pos? (get-in res [:kpis :trade-count]))
+                        (nil? (:mae-stop-sweep res)))))}
 
-    :wf/set-candles
-    (let [batch (api/decode-batch m/->candle (:candles cmd))]
-      (if (seq (:errors batch))
-        (let [e (first (:errors batch))]
-          [:invalid (assoc e :code (keyword "wf" (name (:code e))))])
-        [:valid (assoc state :candles (:valid batch))]))
+   {:name      "pod/lyop-e103-slippage-stress-monotonicity"
+    :source    "LYoP E103 (24:53-25:42) — Dave & Michael: tight-stop / generous slippage stress test"
+    :status    :representable
+    :gaps      []
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/set-execution :patch {:fee-bps 5.0 :slippage-bps 2.0}}
+                {:type :exp/run}
+                {:type :exp/set-execution :patch {:fee-bps 5.0 :slippage-bps 25.0}}
+                {:type :exp/run}]
+    ;; REPRESENTABLE: higher slippage strictly degrades total return on identical trades
+    :expect    (fn [s]
+                 (let [base-ret   (get-in s [:prev-result :kpis :total-return-pct])
+                       stress-ret (get-in s [:last-result :kpis :total-return-pct])]
+                   (and (pos? (get-in s [:last-result :kpis :trade-count]))
+                        (< stress-ret base-ret))))}
 
-    :wf/set-fx-fn
-    [:valid (assoc state :fx-rate-fn (:fx-rate-fn cmd))]
+   {:name      "pod/lyop-e103-mar-r-multiples-and-time-underwater"
+    :source    "LYoP E103 (26:55, 39:16-40:16) & BST Ep. 037/Davey — MAR, Profit Factor, Avg R, Loss Streak, DD duration"
+    :status    :gap
+    :gaps      [{:id 9 :code :gap/mar-pf-r-streak-dd-duration-kpis
+                 :summary "compute-kpis lacks :mar, :profit-factor, :avg-r, :total-r, :max-consec-losses, :max-dd-bars"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/run}]
+    ;; GAP #9: current KPIs include :max-drawdown-pct but omit MAR, Profit Factor, R-multiples, streak & DD duration
+    :expect    (fn [s]
+                 (let [kpis (get-in s [:last-result :kpis])]
+                   (and (m/finite-num? (:max-drawdown-pct kpis))
+                        (nil? (:mar kpis))
+                        (nil? (:profit-factor kpis))
+                        (nil? (:avg-r kpis))
+                        (nil? (:max-consec-losses kpis))
+                        (nil? (:max-dd-bars kpis)))))}
 
-    :wf/set-strategy
-    [:valid (assoc-in state [:spec :strategy] (:strategy cmd))]
+   {:name      "pod/lyop-e103-excursion-timestamps-ordering"
+    :source    "LYoP E103 (36:47-39:16, 40:27) — Dave: scalar MAE/MFE lack timestamps for stop-vs-target ordering"
+    :status    :gap
+    :gaps      [{:id 3 :code :gap/excursion-timestamps-and-scale-in-window
+                 :summary "No :mae-t-sec / :mfe-t-sec timestamps or early scale-in window excursion columns"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
+                {:type :exp/set-execution :patch {:base-ccy :USD :fee-bps 0.0 :slippage-bps 0.0}}
+                {:type :exp/set-strategy
+                 :strategy {:name :expr :buy [:lte :c 10.0] :sell [:gte :c 11.0] :params {}}}
+                {:type :exp/run}]
+    ;; GAP #3: closed trade has no :mae-t-sec or :mfe-t-sec to establish which excursion occurred first
+    :expect    (fn [s]
+                 (let [exit (second (get-in s [:last-result :trades]))]
+                   (and (= :sell (:side exit))
+                        (nil? (:mae-t-sec exit))
+                        (nil? (:mfe-t-sec exit)))))}
 
-    :wf/set-execution
-    [:valid (update-in state [:spec :execution] merge (:patch cmd))]
+   ;; === Line Your Own Pockets E52: Running Out of Buying Power (41:37) ===
 
-    :wf/set-acceptance
-    [:valid (assoc-in state [:spec :acceptance] (:acceptance cmd))]
+   {:name      "pod/lyop-e52-short-side-and-long-short-split"
+    :source    "LYoP E52 (08:55, 12:40) & E114 — Michael & Dave: independent short side & long/short breakdown"
+    :status    :gap
+    :gaps      [{:id 13 :code :gap/short-side-and-borrow-modeling
+                 :summary "Engine is strictly long-only; no :short/:cover signals, borrow bps, or long/short split KPIs"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (falling-bear-candles)}
+                {:type :exp/set-execution :patch {:base-ccy :USD}}
+                {:type :exp/set-strategy
+                 :strategy {:name :expr :buy [:gt :c 200.0] :sell [:lt :c 98.0] :params {}}}
+                {:type :exp/run}]
+    ;; GAP #13: sell signal while flat cannot open a short position (0 trades, no :short-kpis)
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (= 0 (get-in res [:kpis :trade-count]))
+                        (nil? (:short-kpis res)))))}
 
-    :wf/run-baseline
-    (r->step "wf"
-             (execute-spec env state (:spec state) (:include-curves? cmd) "wf-baseline")
-             (fn [out]
-               (-> state
-                   (assoc :baseline out)
-                   (update :history conj {:label :baseline :result out}))))
+   {:name      "pod/lyop-e52-buying-power-cap-and-missed-trades"
+    :source    "LYoP E52 (17:14-22:40) — Dave & Michael: 0-100% BP utilization curve, notional cap & missed-trades ledger"
+    :status    :gap
+    :gaps      [{:id 12 :code :gap/buying-power-curve-cap-and-missed-trades
+                 :summary "No intraday margin multiplier, :buying-power-pct curve, :max-notional-pct cap, or :missed-trades ledger"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/set-execution :patch {:intraday-leverage 4.0 :max-notional-pct 0.25}}
+                {:type :exp/run :include-curves? true}]
+    ;; GAP #12: :curves contains only :equity/:drawdown; no :buying-power-pct series or :missed-trades counterfactuals
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (= 96 (count (get-in res [:curves :equity])))
+                        (nil? (get-in res [:curves :buying-power-pct]))
+                        (nil? (:missed-trades res)))))}
 
-    :wf/run-variant
-    (let [label   (:label cmd)
-          candles (if (:isin cmd)
-                    (:valid (sample/load-sample-candles
-                             (:isin cmd)
-                             (or (:mic cmd) :XETR)
-                             (or (:interval cmd) "5m")))
-                    (:candles state))
-          spec'   (cond-> (:spec state)
-                    (:execution-patch cmd) (update :execution merge (:execution-patch cmd))
-                    (:strategy cmd)        (assoc :strategy (:strategy cmd))
-                    (:acceptance cmd)      (assoc :acceptance (:acceptance cmd)))
-          fx-fn   (or (:fx-rate-fn state)
-                      (venue/fx-rate-fn-from-index (:fx-index state)))
-          res     (exp/run-hypothesis spec'
-                                      (:provenance env)
-                                      candles
-                                      fx-fn
-                                      {:include-curves? (boolean (:include-curves? cmd))
-                                       :run-at          (long (:now-sec env))
-                                       :run-id          (str "wf-" (name (or label :variant)))})]
-      (r->step "wf" res
-               (fn [out]
-                 (-> state
-                     (assoc-in [:variants label] out)
-                     (update :history conj {:label label :result out})))))
+   {:name      "pod/lyop-e52-portfolio-priority-preemption"
+    :source    "LYoP E52 (24:41, 34:34-37:16) & BST Ep. 043 — shared buying power across instruments & signal preemption"
+    :status    :gap
+    :gaps      [{:id 19 :code :gap/multi-instrument-portfolio-preemption
+                 :summary "run-backtest takes a single candle series; no multi-instrument portfolio or priority preemption"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/run}
+                {:type :exp/load-sample-candles :isin "NL0010273215" :mic :XAMS :interval "5m"}
+                {:type :exp/run}]
+    ;; GAP #19: SAP and ASML can only run as isolated single-asset simulations with no shared :portfolio state
+    :expect    (fn [s]
+                 (and (pos? (get-in s [:prev-result :kpis :trade-count]))
+                      (pos? (get-in s [:last-result :kpis :trade-count]))
+                      (nil? (get-in s [:last-result :portfolio]))))}
 
-    ;; --- Unimplemented Practitioner Capabilities (Explicit :gap/... Contracts) ---
+   ;; === Line Your Own Pockets E74 (Amibroker), E46 (Columns) & E111 (Swing/Outliers) ===
 
-    :wf/run-monte-carlo
-    (gap :gap/monte-carlo-drawdown-resampling
-         "Kevin Davey — Better System Trader"
-         "Monte Carlo trade-order resampling (median/95th DD, Risk of Ruin) not yet implemented")
+   {:name      "pod/lyop-e74-declarative-spec-no-hidden-settings"
+    :source    "LYoP E74 (02:28-03:36) — Michael: RealTest explicit script vs hidden AmiBroker report checkboxes"
+    :status    :representable
+    :gaps      []
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/from-cli-flags
+                 :flags {:strategy "sma" :isin "DE0007164600" :mic "XETR" :ticker "SAP"
+                         :capital 25000.0 :base-ccy "EUR" :fee-bps 4.0 :slippage-bps 2.0
+                         :fast 5 :slow 15 :fx-hedged? true}}
+                {:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/run}]
+    ;; REPRESENTABLE: every execution/cost/FX knob is explicit in the persisted canonical EDN hypothesis
+    :expect    (fn [s]
+                 (let [exec (get-in s [:last-result :hypothesis :execution])]
+                   (and (= 1 (get-in s [:last-result :schema/version]))
+                        (= 25000.0 (:initial-capital exec))
+                        (= :EUR (:base-ccy exec))
+                        (= 4.0 (:fee-bps exec))
+                        (= 2.0 (:slippage-bps exec))
+                        (true? (:fx-hedged? exec)))))}
 
-    :wf/compute-losing-streak
-    (gap :gap/max-consecutive-losses-kpi
-         "Kevin Davey — Better System Trader"
-         "Max consecutive losing trades KPI and streak-limit gate not yet implemented")
+   {:name      "pod/lyop-e74-entry-feature-column-library"
+    :source    "LYoP E74 (05:31-06:46) & E46 — Dave: reusable entry feature column library & bucket cruncher"
+    :status    :gap
+    :gaps      [{:id 11 :code :gap/entry-feature-column-library
+                 :summary "Trades carry no :features snapshot at entry and no quantile bucket slicer exists"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.004}}}
+                {:type :exp/run}]
+    ;; GAP #11: trade records lack :features map and result lacks :column-buckets slicer output
+    :expect    (fn [s]
+                 (let [res (:last-result s)
+                       tr  (first (:trades res))]
+                   (and (some? tr)
+                        (nil? (:features tr))
+                        (nil? (:column-buckets res)))))}
 
-    :wf/run-walk-forward
-    (gap :gap/walk-forward-is-oos-analysis
-         "Robert Pardo — Better System Trader Ep. 060"
-         "Rolling/anchored IS->OOS Walk-Forward Analysis and WFE ratio not yet implemented")
+   {:name      "pod/lyop-e74-bite-sized-batch-validation"
+    :source    "LYoP E74 (15:47-16:40) — Dave: validate a bite-sized data chunk before committing a large import"
+    :status    :representable
+    :gaps      []
+    :context   :ingest
+    :init      ing-init
+    :cmds      [{:cmd {:type :ingest/iex-jsonl-strict
+                       :rows [{"open" 100.0 "high" 95.0 "low" 90.0 "close" 94.0
+                               "volume" 100 "last_timestamp" 1797281999000000000}]}
+                 :expect-invalid? true
+                 :expect-code :ingest/ohlc-invariant}
+                {:type :ingest/iex-jsonl-strict
+                 :rows [{"date" "2026-12-21" "open" 325.0 "high" 329.5 "low" 324.2
+                         "close" 328.1 "volume" 41200000 "last_timestamp" 1797843600000000000}]}]
+    ;; REPRESENTABLE: strict batch decoder rejects malformed OHLC bars before corrupting state
+    :expect    (fn [s]
+                 (= 1 (count (get-in s [:iex-candles :valid]))))}
 
-    :wf/set-fill-timing
-    (gap :gap/next-bar-open-execution
-         "Cesar Alvarez — Better System Trader Ep. 037"
-         "Next-bar open execution (eliminating same-bar close look-ahead) not yet implemented")
+   {:name      "pod/lyop-e74-local-offline-reproducibility"
+    :source    "LYoP E74 (19:36-20:27, 29:04) — Dave & Michael: local-first execution with zero SaaS dependency"
+    :status    :representable
+    :gaps      []
+    :context   :transport
+    :init      tx-init
+    :cmds      [{:type :tx/dispatch
+                 :slot :chart/candles
+                 :req-fn api/req-mifid-candles
+                 :req-params {:isin "DE0007164600" :mic :XETR :interval "5m"}
+                 :decoder-fn api/decode-mifid-candles
+                 :sample-fn #(sample/load-sample-candles "DE0007164600" :XETR "5m")}]
+    ;; REPRESENTABLE: with nil token, workbench runs 100% locally with zero outbound network effects
+    :expect    (fn [s]
+                 (let [badge (sm/project-connection-badge (:token s) (:tx s))]
+                   (and (empty? (:effects s))
+                        (= :sample (:kind badge))
+                        (= 96 (count (get-in s [:tx :slots :chart/candles :data :valid]))))))}
 
-    :wf/set-stop-policy
-    (gap :gap/stop-loss-and-target-orders
-         "Cesar Alvarez — Better System Trader Ep. 037"
-         "Stop-loss (%, ATR, trailing ATR, intraday vs EOD-close eval) and profit targets not yet implemented")
+   {:name      "pod/lyop-e74-orb-gap-and-time-of-day-fields"
+    :source    "LYoP E74 (34:34-37:03) — Michael: ORB starter skeleton requires prior close/gap %, time-of-day, OR high"
+    :status    :gap
+    :gaps      [{:id 10 :code :gap/orb-session-and-gap-primitives
+                 :summary "indicator-xf lacks :prev-day-close, :gap-pct, :minute-of-day, :or-high/:or-low, and :rvol"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy
+                 :strategy {:name   :expr
+                            :buy    [:and [:gt :gap-pct 0.01]
+                                          [:gte :minute-of-day 570]
+                                          [:gt :c :or-high]]
+                            :sell   [:gte :minute-of-day 955]
+                            :params {}}}
+                {:type :exp/run}]
+    ;; GAP #10: :gap-pct / :minute-of-day / :or-high evaluate to nil in eval-expr -> 0 trades
+    :expect    (fn [s]
+                 (= 0 (get-in s [:last-result :kpis :trade-count])))}
 
-    :wf/compute-r-multiples
-    (gap :gap/r-multiple-and-expectancy-metrics
-         "Cesar Alvarez — Better System Trader Ep. 037"
-         "Van Tharp R-multiples (Avg R, Total R, expectancy, profit factor) not yet implemented")
+   {:name      "pod/lyop-e111-outlier-removal-sensitivity"
+    :source    "LYoP E111 & E103 (21:22) — Dave & Michael: check if edge collapses after dropping top outlier trade(s)"
+    :status    :gap
+    :gaps      [{:id 18 :code :gap/outlier-removal-sensitivity
+                 :summary "compute-kpis lacks :return-ex-top-1 / :return-ex-top-3 outlier-removal sensitivity metrics"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (outlier-spike-candles)}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
+                {:type :exp/run}]
+    ;; GAP #18: single +40% jump produces >30% total return, with no :return-ex-top-1 stress readout
+    :expect    (fn [s]
+                 (let [kpis (get-in s [:last-result :kpis])]
+                   (and (> (:total-return-pct kpis) 30.0)
+                        (nil? (:return-ex-top-1 kpis)))))}
 
-    :wf/simulate-gap-fill
-    (gap :gap/overnight-gap-stop-slippage
-         "Cesar Alvarez Ep. 130 / Ernest Chan Ep. 012"
-         "Overnight gap-through-stop fills at opening print not yet implemented")
+   ;; === Better System Trader (Secondary Validation Series) ===
 
-    :wf/set-session-eod-flat
-    (gap :gap/intraday-eod-flat-out
-         "Dr. Ernest Chan — Better System Trader Ep. 012"
-         "Intraday end-of-day flat-out (force liquidate before close) not yet implemented")
+   {:name      "pod/bst-ep037-next-bar-open-no-lookahead"
+    :source    "BST Ep. 037 & Ep. 003 — Cesar Alvarez: next-bar open execution eliminates same-bar close look-ahead"
+    :status    :gap
+    :gaps      [{:id 1 :code :gap/next-bar-open-execution
+                 :summary "step-bar fills at the signal bar's :c (look-ahead) instead of next bar's :o"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (next-open-gap-candles)}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open}}
+                {:type :exp/run}]
+    ;; GAP #1: fills at bar 0's :c (100.5) instead of bar 1's :o (104.0)
+    :expect    (fn [s]
+                 (let [fill-px (:price (first (get-in s [:last-result :trades])))]
+                   (< (cpp/fabs (- 100.5 fill-px)) 1e-6)))}
 
-    :wf/set-system-dd-breaker
-    (gap :gap/system-drawdown-circuit-breaker
-         "Dr. Ernest Chan — Better System Trader Ep. 012"
-         "System-level max-drawdown halt circuit breaker not yet implemented")
+   {:name      "pod/bst-ep037-stop-types-intraday-vs-eod"
+    :source    "BST Ep. 037 — Cesar Alvarez: %/ATR/trailing stops with intraday-touch vs EOD-close evaluation"
+    :status    :gap
+    :gaps      [{:id 4 :code :gap/stop-loss-and-target-orders
+                 :summary "No stop-loss (% / ATR / trailing) or profit-target execution (intraday vs EOD-close eval)"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (intraday-stop-shakeout-candles)}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0
+                                                  :stop {:kind :pct :value 5.0 :eval :intraday}}}
+                {:type :exp/run}]
+    ;; GAP #4: bar 2 drops -8% intraday (l=92.0) past the 5% stop, yet step-bar never exits (still 1 buy trade)
+    :expect    (fn [s]
+                 (let [trades (get-in s [:last-result :trades])]
+                   (and (= 1 (count trades))
+                        (= :buy (:side (first trades))))))}
 
-    :wf/compute-rolling-regimes
-    (gap :gap/rolling-window-regime-breakdown
-         "Tomas Nesnidal — Better System Trader Ep. 184"
-         "Rolling N-trade / periodic regime win-rate and profit-factor breakdown not yet implemented")
+   {:name      "pod/bst-ep003-overnight-gap-through-stop"
+    :source    "BST Ep. 003 & Ep. 130 — Cesar Alvarez: overnight gap-down must fill stop at gap open, not stop price"
+    :status    :gap
+    :gaps      [{:id 5 :code :gap/overnight-gap-stop-slippage
+                 :summary "No gap-through-stop fill clamping to opening print (:o) when open breaches stop"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (overnight-gap-down-candles)}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0
+                                                  :stop {:kind :pct :value 4.0 :eval :intraday}}}
+                {:type :exp/run}]
+    ;; GAP #5: series suffers >10% overnight gap drawdown on bar 6 (open 93.28), but no gap-stop exit occurs
+    :expect    (fn [s]
+                 (and (> (get-in s [:last-result :kpis :max-drawdown-pct]) 10.0)
+                      (= 1 (get-in s [:last-result :kpis :trade-count]))))}
 
-    :wf/set-dynamic-sizing
-    (gap :gap/dynamic-position-sizing-qualifiers
-         "Tomas Nesnidal — Better System Trader Ep. 184"
-         "Dynamic Position Sizing (DPS) via external market-regime qualifiers not yet implemented")
+   {:name      "pod/bst-ep060-walk-forward-is-oos-and-wfe"
+    :source    "BST Ep. 060 — Robert Pardo: rolling IS->OOS Walk-Forward Optimization & WFE degradation score"
+    :status    :partial
+    :gaps      [{:id 14 :code :gap/walk-forward-is-oos-analysis
+                 :summary "Grid sweep evaluates 100% in-sample; no IS/OOS walk-forward stitching or :wfe ratio"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover
+                                                    :params {:fast-win [4 6 8] :slow-win [14 20]}}}
+                {:type :exp/run :include-curves? false}]
+    ;; PARTIAL / GAP #14: 3x2 Cartesian sweep runs today, but 100% in-sample with no :walk-forward or :wfe
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (= 6 (:sweep-count res))
+                        (nil? (:walk-forward res))
+                        (nil? (:wfe res)))))}
 
-    :wf/evaluate-param-plateau
-    (gap :gap/parameter-plateau-stability
-         "Tomas Nesnidal Ep. 043 / Adrian Reid Ep. 206"
-         "2D parameter-plateau neighbor stability scoring not yet implemented")
+   {:name      "pod/bst-ehlers-parameter-plateau-median-to-peak"
+    :source    "BST (John Ehlers & Alvarez Ep. 003) — 50th-percentile-to-peak ratio & parameter-plateau stability"
+    :status    :partial
+    :gaps      [{:id 15 :code :gap/parameter-plateau-stability
+                 :summary "Grid sweep returns flat runs without :median-to-peak-ratio or neighbor :plateau-score"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover
+                                                    :params {:fast-win [4 6 8] :slow-win [14 18 22]}}}
+                {:type :exp/run :include-curves? false}]
+    ;; PARTIAL / GAP #15: 3x3 grid expands to 9 runs, but lacks :median-to-peak-ratio and :plateau-score
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (= 9 (:sweep-count res))
+                        (nil? (:median-to-peak-ratio res))
+                        (nil? (:plateau-score res)))))}
 
-    :wf/run-cross-market
-    (gap :gap/multi-instrument-portfolio-backtest
-         "Tomas Nesnidal — Better System Trader Ep. 043"
-         "Unified multi-instrument / cross-market portfolio backtest not yet implemented")
+   {:name      "pod/bst-ep061-monte-carlo-safe-f-and-ruin"
+    :source    "BST Ep. 061 (Howard Bandy) & Kevin Davey — pre-committed SPC gate + Monte Carlo 95th DD, Ruin & Safe-F"
+    :status    :partial
+    :gaps      [{:id 16 :code :gap/monte-carlo-safe-f-and-ruin
+                 :summary "No seeded Monte Carlo trade-order bootstrap for 95th DD, Risk of Ruin, Safe-F, or CAR-25"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/set-acceptance :acceptance {:min-trades 2 :max-drawdown-pct 0.01}}
+                {:type :exp/run}]
+    ;; PARTIAL / GAP #16: pre-committed historical DD gate falsifies cleanly, but :monte-carlo / :safe-f absent
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (false? (get-in res [:verdict :passed?]))
+                        (some #(= :max-drawdown-pct %) (get-in res [:verdict :failed-checks]))
+                        (nil? (:monte-carlo res))
+                        (nil? (:safe-f res)))))}
 
-    :wf/compute-mae-mfe
-    (gap :gap/mae-mfe-path-efficiency
-         "Dave Mabe & Michael Nauss — Line Your Own Pockets"
-         "Per-trade MAE/MFE tracking and profit/inefficiency path objective not yet implemented")
+   {:name      "pod/bst-ep061-state-signals-and-yearly-curves"
+    :source    "BST Ep. 061 (Howard Bandy) & LYoP E74 (24:50) — per-bar state signals & per-year reset curves"
+    :status    :gap
+    :gaps      [{:id 17 :code :gap/state-signals-and-yearly-curves
+                 :summary "No per-bar :position-state (:long/:flat/:short) series or :yearly-curves reset breakdown"}]
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+                {:type :exp/set-strategy :strategy {:name :ema-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/run :include-curves? true}]
+    ;; GAP #17: cumulative equity curve emitted (96 bars), but :position-state and :yearly-curves absent
+    :expect    (fn [s]
+                 (let [res (:last-result s)]
+                   (and (= 96 (count (get-in res [:curves :equity])))
+                        (nil? (get-in res [:curves :position-state]))
+                        (nil? (:yearly-curves res)))))}
 
-    :wf/slice-feature-columns
-    (gap :gap/entry-feature-column-cruncher
-         "Dave Mabe — Line Your Own Pockets (Library of Columns)"
-         "Entry feature column library and bucket performance slicer not yet implemented")
+   ;; === Sparcero Multi-Currency Domain Strength ===
 
-    :wf/outlier-removal-stress
-    (gap :gap/outlier-removal-sensitivity
-         "Dave Mabe — Line Your Own Pockets"
-         "Top-N outlier-trade removal sensitivity stress test not yet implemented")
-
-    :wf/enable-short-selling
-    (gap :gap/short-side-and-borrow-modeling
-         "Dave Mabe — Line Your Own Pockets"
-         "Independent short-side rules and borrow/locate cost modeling not yet implemented")
-
-    :wf/set-buying-power-cap
-    (gap :gap/buying-power-concurrency-limits
-         "Dave Mabe — Line Your Own Pockets"
-         "Buying-power and concurrent-position choke-point cap not yet implemented")
-
-    :wf/set-risk-per-trade
-    (gap :gap/fixed-fractional-risk-sizing
-         "Lance Breitstein (CWT Ep. 228/236) / Mike Bellafiore"
-         "Fixed-fractional 1R risk-per-trade share sizing not yet implemented")
-
-    :wf/set-daily-loss-limit
-    (gap :gap/daily-max-loss-circuit-breaker
-         "Lance Breitstein (CWT Ep. 228/236) / Mike Bellafiore"
-         "Intraday daily max-loss circuit breaker not yet implemented")
-
-    :wf/set-session-window
-    (gap :gap/time-of-day-session-filter
-         "Lance Breitstein / Dave Mabe"
-         "Session time-of-day entry window filter not yet implemented")
-
-    :wf/walk-away-analysis
-    (gap :gap/walk-away-exit-analysis
-         "Mike Bellafiore / Dave Mabe"
-         "Walk-away exit comparison (+N bars / hold-to-EOD) not yet implemented")
-
-    [:invalid {:code :wf/unknown-command :cmd (:type cmd)}]))
-
-(def contexts
-  {:workflow workflow-step})
-
-;; ---------- 12 Podcast-Derived Acceptance Scenarios ----------
-
-(def catalog
-  [;; 1. Kevin Davey (Better System Trader): Pre-committed SPC + Monte Carlo Risk of Ruin
-   {:name "pod/davey-spc-precommitment-and-mc-dd"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "davey-spc-sma-gate"
-            :source "Better System Trader — Kevin Davey (6 Ways to Detect a Failing Strategy)"
-            :acceptance {:min-trades 2 :max-drawdown-pct 15.0 :min-sharpe 0.5}}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Tightening SPC drawdown ceiling to 0.01% must falsify the strategy deterministically
-           {:type :wf/run-variant
-            :label :strict-spc-kill
-            :acceptance {:min-trades 2 :max-drawdown-pct 0.01}}
-           ;; Missing: Monte Carlo trade-order resampling (1000 shuffles -> 95th DD + Risk of Ruin)
-           {:cmd {:type :wf/run-monte-carlo :iterations 1000 :ruin-dd-pct 20.0 :seed 42}
-            :expect-invalid? true
-            :expect-code :gap/monte-carlo-drawdown-resampling}
-           ;; Missing: Max consecutive losing trades streak KPI
-           {:cmd {:type :wf/compute-losing-streak :max-allowed-streak 6}
-            :expect-invalid? true
-            :expect-code :gap/max-consecutive-losses-kpi}]
-    :expect (fn [s]
-              (let [base   (:baseline s)
-                    killed (get-in s [:variants :strict-spc-kill])]
-                (and (= "davey-spc-sma-gate" (get-in s [:hypothesis-meta :id]))
-                     (pos? (get-in base [:kpis :trade-count]))
-                     (false? (get-in killed [:verdict :passed?]))
-                     (some #(= :max-drawdown-pct %) (get-in killed [:verdict :failed-checks])))))}
-
-   ;; 2. Robert Pardo (Better System Trader Ep. 060): Walk-Forward Optimization & WFE
-   {:name "pod/pardo-ep060-walk-forward-and-wfe"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "pardo-wfa-sma"
-            :source "Better System Trader Ep. 060 — Robert Pardo (Walk-Forward Optimization)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           ;; Today: full-sample Cartesian grid sweep works (6 parameter cells)
-           {:type :wf/set-strategy :strategy {:name :sma-crossover
-                                              :params {:fast-win [4 6 8] :slow-win [14 20]}}}
-           {:type :wf/run-baseline :include-curves? false}
-           ;; Missing: Rolling IS/OOS Walk-Forward Optimization & WFE degradation score
-           {:cmd {:type :wf/run-walk-forward :is-bars 40 :oos-bars 14 :anchored? false :min-wfe 0.50}
-            :expect-invalid? true
-            :expect-code :gap/walk-forward-is-oos-analysis}]
-    :expect (fn [s]
-              (let [sweep (:baseline s)]
-                (and (= 6 (:sweep-count sweep))
-                     (= 6 (count (:runs sweep)))
-                     (every? #(m/finite-num? (get-in % [:kpis :total-return-pct])) (:runs sweep)))))}
-
-   ;; 3. Cesar Alvarez (Better System Trader Ep. 037): Stop Types, Next-Bar Open & R-Multiples
-   {:name "pod/alvarez-ep037-stop-types-and-r-multiples"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "alvarez-stop-ablation"
-            :source "Better System Trader Ep. 037 — Cesar Alvarez (Stop Loss Types Tested)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           ;; Today: No-stop VWAP mean-reversion baseline executes cleanly
-           {:type :wf/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.003}}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Missing: Next-bar open fill (eliminate same-bar close look-ahead)
-           {:cmd {:type :wf/set-fill-timing :fill-at :next-bar-open}
-            :expect-invalid? true
-            :expect-code :gap/next-bar-open-execution}
-           ;; Missing: Compare % stop, ATR stop, trailing ATR, and EOD-close vs intraday-touch eval
-           {:cmd {:type :wf/set-stop-policy :kind :atr-max-loss :atr-mult 2.0 :eval-on :eod-close :target-r 2.0}
-            :expect-invalid? true
-            :expect-code :gap/stop-loss-and-target-orders}
-           ;; Missing: Van Tharp R-multiples (Avg R, Total R, Expectancy, Profit Factor)
-           {:cmd {:type :wf/compute-r-multiples :initial-risk-r 1.0}
-            :expect-invalid? true
-            :expect-code :gap/r-multiple-and-expectancy-metrics}]
-    :expect (fn [s]
-              (and (some? (:baseline s))
-                   (= 96 (count (get-in s [:baseline :curves :equity])))
-                   (m/finite-num? (get-in s [:baseline :kpis :total-return-pct]))))}
-
-   ;; 4. Cesar Alvarez (Better System Trader Ep. 130): Overnight Gap-Through-Stop Fill Realism
-   {:name "pod/alvarez-ep130-overnight-gap-through-stop"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "alvarez-gap-fill-realism"
-            :source "Better System Trader Ep. 130 — Cesar Alvarez (Mean Reversion Regimes & Exits)"}
-           {:type :wf/set-candles :candles (overnight-gap-down-candles)}
-           {:type :wf/set-strategy :strategy {:name :buy-and-hold :params {}}}
-           {:type :wf/set-execution :patch {:initial-capital 10000.0 :fee-bps 0.0 :slippage-bps 0.0}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Missing: Stop at -4% must fill at the -12% overnight gap open (93.28), not at 101.76
-           {:cmd {:type :wf/simulate-gap-fill :stop-pct 4.0 :fill-policy :gap-open}
-            :expect-invalid? true
-            :expect-code :gap/overnight-gap-stop-slippage}]
-    :expect (fn [s]
-              ;; Baseline buy-and-hold experiences the real >10% drawdown from the overnight gap
-              (and (= 12 (count (:candles s)))
-                   (> (get-in s [:baseline :kpis :max-drawdown-pct]) 10.0)))}
-
-   ;; 5. Dr. Ernest Chan (Better System Trader Ep. 012): EOD Flat-Out & System-Level DD Stop
-   {:name "pod/chan-ep012-eod-flat-and-system-dd-breaker"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "chan-eod-and-sys-dd"
-            :source "Better System Trader Ep. 012 — Dr. Ernest Chan (Quant, Momentum & Drawdowns)"}
-           {:type :wf/load-sample :isin "NL0010273215" :mic :XAMS :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.004}}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Missing: Intraday EOD flat-out before close to eliminate overnight gap risk
-           {:cmd {:type :wf/set-session-eod-flat :flatten-minutes-before-close 5}
-            :expect-invalid? true
-            :expect-code :gap/intraday-eod-flat-out}
-           ;; Missing: System-level max-drawdown circuit breaker (halt new entries on structural break)
-           {:cmd {:type :wf/set-system-dd-breaker :halt-dd-pct 15.0}
-            :expect-invalid? true
-            :expect-code :gap/system-drawdown-circuit-breaker}]
-    :expect (fn [s]
-              (and (= 96 (count (get-in s [:baseline :curves :drawdown])))
-                   (m/finite-num? (get-in s [:baseline :kpis :max-drawdown-pct]))))}
-
-   ;; 6. Tomas Nesnidal (Better System Trader Ep. 184): Rolling Regimes & Dynamic Position Sizing
-   {:name "pod/nesnidal-ep184-rolling-regimes-and-dps"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "nesnidal-dps-qualifiers"
-            :source "Better System Trader Ep. 184 — Tomas Nesnidal (Dynamic Position Sizing)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :ema-crossover :params {:fast-win 4 :slow-win 12}}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Missing: Rolling 10-trade regime breakdown showing win-rate / PF dispersion
-           {:cmd {:type :wf/compute-rolling-regimes :window-trades 10}
-            :expect-invalid? true
-            :expect-code :gap/rolling-window-regime-breakdown}
-           ;; Missing: Dynamic Position Sizing scaled by external volatility/regime qualifier
-           {:cmd {:type :wf/set-dynamic-sizing :qualifier :atr-regime :low-vol-mult 1.25 :high-vol-mult 0.5}
-            :expect-invalid? true
-            :expect-code :gap/dynamic-position-sizing-qualifiers}]
-    :expect (fn [s]
-              (and (pos? (get-in s [:baseline :kpis :trade-count]))
-                   (m/finite-num? (get-in s [:baseline :kpis :total-return-pct]))))}
-
-   ;; 7. Tomas Nesnidal (Ep. 043) & Adrian Reid (Ep. 206): Parameter Plateaus & Cross-Market Robustness
-   {:name "pod/nesnidal-ep043-plateau-and-cross-market"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "nesnidal-cross-market-plateau"
-            :source "Better System Trader Ep. 043 (Tomas Nesnidal) & Ep. 206 (Adrian Reid)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :sma-crossover
-                                              :params {:fast-win [4 6 8] :slow-win [14 18 22]}}}
-           ;; Today: identical grid runs independently on SAP (XETR) and ASML (XAMS)
-           {:type :wf/run-baseline :include-curves? false}
-           {:type :wf/run-variant :label :asml-xams :isin "NL0010273215" :mic :XAMS :interval "5m"}
-           ;; Missing: Parameter-plateau neighbor stability score (reject isolated peak spikes)
-           {:cmd {:type :wf/evaluate-param-plateau :min-neighbor-positive-frac 0.70}
-            :expect-invalid? true
-            :expect-code :gap/parameter-plateau-stability}
-           ;; Missing: Unified multi-instrument portfolio execution with shared equity & correlation
-           {:cmd {:type :wf/run-cross-market :universe [["DE0007164600" :XETR] ["NL0010273215" :XAMS]]}
-            :expect-invalid? true
-            :expect-code :gap/multi-instrument-portfolio-backtest}]
-    :expect (fn [s]
-              (and (= 9 (get-in s [:baseline :sweep-count]))
-                   (= 9 (get-in s [:variants :asml-xams :sweep-count]))))}
-
-   ;; 8. Dave Mabe & Michael Nauss (Line Your Own Pockets): MAE/MFE & Trade Path Efficiency
-   {:name "pod/mabe-lyop-mae-mfe-path-efficiency"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "mabe-path-efficiency"
-            :source "Line Your Own Pockets — Dave Mabe & Michael Nauss (Advanced Metrics & Optimizing)"}
-           {:type :wf/load-sample :isin "NL0010273215" :mic :XAMS :interval "5m"}
-           {:type :wf/set-strategy
-            :strategy {:name   :expr
-                       :buy    [:and [:gt :ema-fast :ema-slow] [:gt :c :vwap]]
-                       :sell   [:lt :ema-fast :ema-slow]
-                       :params {:fast-win 5 :slow-win 15}}}
-           {:type :wf/run-baseline :include-curves? true}
-           ;; Missing: Per-trade MAE/MFE tracking & profit / (loss-from-mfe + gain-from-mae) efficiency
-           {:cmd {:type :wf/compute-mae-mfe :objective :profit-over-inefficiency}
-            :expect-invalid? true
-            :expect-code :gap/mae-mfe-path-efficiency}]
-    :expect (fn [s]
-              (let [trades (get-in s [:baseline :trades])]
-                (and (pos? (count trades))
-                     (some #(= :sell (:side %)) trades))))}
-
-   ;; 9. Dave Mabe (Line Your Own Pockets): Entry Feature Column Library & Bucket Slicer
-   {:name "pod/mabe-lyop-column-library-and-bucket-cruncher"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "mabe-column-cruncher"
-            :source "Line Your Own Pockets — Dave Mabe (The Key to Backtesting: Your Library of Columns)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.004}}}
-           {:type :wf/run-baseline :include-curves? false}
-           ;; Missing: Attach entry feature columns (time-of-day, ATR, VWAP dist, gap %) & slice buckets
-           {:cmd {:type :wf/slice-feature-columns
-                  :columns [:time-of-day :atr-14 :vwap-dist-bps :gap-pct]
-                  :buckets 5}
-            :expect-invalid? true
-            :expect-code :gap/entry-feature-column-cruncher}]
-    :expect (fn [s]
-              (and (some? (get-in s [:baseline :kpis]))
-                   (m/finite-num? (get-in s [:baseline :kpis :total-return-pct]))))}
-
-   ;; 10. Dave Mabe (LYoP) & Brian Blandin (BST Ep. 199): Cost Stress Monotonicity & Outlier Removal
-   {:name "pod/mabe-lyop-outlier-and-slippage-stress"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "mabe-stress-cost-and-outliers"
-            :source "Line Your Own Pockets (Dave Mabe) & Better System Trader Ep. 199 (Brian Blandin)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
-           {:type :wf/set-execution :patch {:fee-bps 5.0 :slippage-bps 2.0}}
-           {:type :wf/run-baseline :include-curves? false}
-           ;; Today: Generous 3x cost stress test runs and MUST monotonically reduce or preserve return
-           {:type :wf/run-variant
-            :label :stress-3x-costs
-            :execution-patch {:fee-bps 15.0 :slippage-bps 10.0}}
-           ;; Missing: Outlier-removal sensitivity (drop top 3 winning trades, recompute PnL & Sharpe)
-           {:cmd {:type :wf/outlier-removal-stress :drop-top-n 3}
-            :expect-invalid? true
-            :expect-code :gap/outlier-removal-sensitivity}]
-    :expect (fn [s]
-              (let [base-ret   (get-in s [:baseline :kpis :total-return-pct])
-                    stress-ret (get-in s [:variants :stress-3x-costs :kpis :total-return-pct])
-                    n-trades   (get-in s [:baseline :kpis :trade-count])]
-                (and (pos? n-trades)
-                     (< stress-ret base-ret))))}
-
-   ;; 11. Dave Mabe (Line Your Own Pockets): Separate Long/Short & Buying-Power Choke Points
-   {:name "pod/mabe-lyop-long-short-and-buying-power"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "mabe-long-short-bp"
-            :source "Line Your Own Pockets — Dave Mabe (Separate Long/Short & Buying Power)"}
-           {:type :wf/load-sample :isin "DE0007164600" :mic :XETR :interval "5m"}
-           {:type :wf/set-strategy :strategy {:name :ema-crossover :params {:fast-win 5 :slow-win 15}}}
-           {:type :wf/run-baseline :include-curves? false}
-           ;; Missing: Independent short-side strategy + borrow/locate fee modeling
-           {:cmd {:type :wf/enable-short-selling :borrow-annual-bps 150.0 :separate-short-params? true}
-            :expect-invalid? true
-            :expect-code :gap/short-side-and-borrow-modeling}
-           ;; Missing: Overlapping intraday position / buying-power concurrency limits
-           {:cmd {:type :wf/set-buying-power-cap :max-concurrent-positions 3 :max-gross-leverage 2.0}
-            :expect-invalid? true
-            :expect-code :gap/buying-power-concurrency-limits}]
-    :expect (fn [s]
-              (let [trades (get-in s [:baseline :trades])]
-                ;; Today: engine is strictly long-only (:buy -> :sell cycles)
-                (and (pos? (count trades))
-                     (every? #(contains? #{:buy :sell} (:side %)) trades))))}
-
-   ;; 12. Lance Breitstein (Chat With Traders Ep. 228/236) & Mike Bellafiore (SMB Playbook)
-   {:name "pod/breitstein-playbook-risk-sizing-and-daily-stop"
-    :context :workflow
-    :init workflow-init
-    :cmds [{:type :wf/precommit-hypothesis
-            :id "breitstein-playbook-risk"
-            :source "Chat With Traders Ep. 228/236 (Lance Breitstein) & SMB Playbook (Mike Bellafiore)"
-            :setup-tag :opening-drive}
-           {:type :wf/set-candles :candles (rising-usd-candles)}
-           {:type :wf/set-fx-fn
-            :fx-rate-fn (fn [t-sec from to]
-                          (if (= from to)
-                            1.0
-                            (let [day (/ (- t-sec 1797900000.0) 86400.0)]
-                              (- 0.90 (* 0.01 day)))))}
-           {:type :wf/set-strategy :strategy {:name :buy-and-hold :params {}}}
-           {:type :wf/set-execution :patch {:initial-capital 50000.0 :base-ccy :EUR
-                                            :fee-bps 0.0 :slippage-bps 0.0 :fx-hedged? true}}
-           {:type :wf/run-baseline :include-curves? false}
-           {:type :wf/run-variant :label :unhedged :execution-patch {:fx-hedged? false}}
-           ;; Missing: Fixed-fractional 1R risk-per-trade share sizing
-           {:cmd {:type :wf/set-risk-per-trade :risk-pct-of-equity 1.0}
-            :expect-invalid? true
-            :expect-code :gap/fixed-fractional-risk-sizing}
-           ;; Missing: Daily max-loss circuit breaker halting new entries for the rest of session
-           {:cmd {:type :wf/set-daily-loss-limit :max-daily-loss-r 2.0}
-            :expect-invalid? true
-            :expect-code :gap/daily-max-loss-circuit-breaker}
-           ;; Missing: Session time-of-day window filter (e.g., avoid midday chop)
-           {:cmd {:type :wf/set-session-window :allow-utc [["08:05" "11:00"] ["14:30" "16:15"]]}
-            :expect-invalid? true
-            :expect-code :gap/time-of-day-session-filter}
-           ;; Missing: Walk-away analysis comparing realized exit vs holding +N bars / EOD
-           {:cmd {:type :wf/walk-away-analysis :horizons-bars [3 6 12] :compare-eod? true}
-            :expect-invalid? true
-            :expect-code :gap/walk-away-exit-analysis}]
-    :expect (fn [s]
-              (let [hedged   (get-in s [:baseline :kpis :total-return-pct])
-                    unhedged (get-in s [:variants :unhedged :kpis :total-return-pct])]
-                ;; Today: multi-currency FX-hedged attribution isolates stock return from USD slide
-                (and (= :opening-drive (get-in s [:hypothesis-meta :setup-tag]))
-                     (> hedged (+ unhedged 5.0)))))}])
+   {:name      "pod/sparcero-cross-venue-fx-attribution"
+    :source    "Sparcero EU/UK/US cross-venue domain — FX-hedged vs spot return attribution on depreciating currency"
+    :status    :representable
+    :gaps      []
+    :context   :experiment
+    :init      exp-init
+    :cmds      [{:type :exp/set-candles :candles (rising-usd-candles)}
+                {:type :exp/set-fx-fn
+                 :fx-rate-fn (fn [t-sec from to]
+                               (if (= from to)
+                                 1.0
+                                 (let [day (/ (- t-sec 1797900000.0) 86400.0)]
+                                   (- 0.90 (* 0.01 day)))))}
+                {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+                {:type :exp/set-execution :patch {:initial-capital 50000.0 :base-ccy :EUR
+                                                  :fee-bps 0.0 :slippage-bps 0.0 :fx-hedged? true}}
+                {:type :exp/run}
+                {:type :exp/set-execution :patch {:fx-hedged? false}}
+                {:type :exp/run}]
+    ;; REPRESENTABLE: hedged EUR return isolates equity alpha from USD depreciation (> 5% spread)
+    :expect    (fn [s]
+                 (let [hedged   (get-in s [:prev-result :kpis :total-return-pct])
+                       unhedged (get-in s [:last-result :kpis :total-return-pct])]
+                   (> hedged (+ unhedged 5.0))))}])
 
 (defn recorded-gaps
-  "Extracts the ordered vector of distinct :gap/... codes currently pinned by `catalog`."
-  []
-  (vec (distinct
-        (for [sc  catalog
-              cmd (:cmds sc)
-              :when (and (map? cmd) (:expect-invalid? cmd) (:expect-code cmd))]
-          (:expect-code cmd)))))
+  "Extracts the sequentially ordered vector of open gap records (`{:id :code :summary :scenario}`)
+   directly from `pod-catalog` so CLI `--gaps` and docs cannot drift."
+  [pod-catalog]
+  (vec (sort-by :id
+                (for [sc pod-catalog
+                      g  (:gaps sc)]
+                  (assoc g :scenario (:name sc))))))

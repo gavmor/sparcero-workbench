@@ -209,6 +209,7 @@
    :candles     []
    :fx-index    (:fx-index env)
    :fx-rate-fn  nil
+   :prev-result nil
    :last-result nil})
 
 (defn experiment-step [env state cmd]
@@ -253,7 +254,10 @@
                  {:include-curves? (boolean (:include-curves? cmd))
                   :run-at          (long (:now-sec env))
                   :run-id          (or (:run-id cmd) "scenario-run")})]
-      (r->step "exp" res (fn [out] (assoc state :last-result out))))
+      (r->step "exp" res (fn [out]
+                           (assoc state
+                                  :prev-result (:last-result state)
+                                  :last-result out))))
 
     [:invalid {:code :exp/unknown-command :cmd (:type cmd)}]))
 
@@ -318,11 +322,10 @@
     [:invalid {:code :ingest/unknown-command :cmd (:type cmd)}]))
 
 (def contexts
-  (merge {:transport  transport-step
-          :market     market-step
-          :experiment experiment-step
-          :ingest     ingest-step}
-         pod/contexts))
+  {:transport  transport-step
+   :market     market-step
+   :experiment experiment-step
+   :ingest     ingest-step})
 
 ;; ---------- Helper Synthetic Series for Deterministic Scenarios ----------
 
@@ -846,8 +849,14 @@
               (and (= :invalid (first r))
                    (= :ingest/unknown-command (:code (second r)))))}])
 
+(def pod-catalog
+  (pod/build-catalog {:experiment experiment-init
+                      :ingest     ingest-init
+                      :transport  transport-init
+                      :market     market-init}))
+
 (def catalog
-  (into core-catalog pod/catalog))
+  (into core-catalog pod-catalog))
 
 ;; ---------- Runners ----------
 
@@ -871,4 +880,4 @@
   (scenarios/failures results))
 
 (defn recorded-gaps []
-  (pod/recorded-gaps))
+  (pod/recorded-gaps pod-catalog))

@@ -326,8 +326,8 @@
   (if (:gaps opts)
     (let [gaps (sc/recorded-gaps)]
       (println (str "Recorded capability gaps (" (count gaps) "):"))
-      (doseq [g gaps]
-        (println " " g))
+      (doseq [{:keys [id code scenario summary]} gaps]
+        (println (str "  Gap #" id "  " code "  [" scenario "] — " summary)))
       (exit! 0))
     (let [flt     (:filter opts)
           results (sc/run-catalog flt)
