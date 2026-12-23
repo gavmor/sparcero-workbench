@@ -144,12 +144,20 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "22/22 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (22/22 passed)")
+        assert p.returncode == 0 and "34/34 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (34/34 passed)")
 
         p = run_cli(["scenarios", "--filter", "transport"])
         assert p.returncode == 0 and "7/7 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter transport (7/7 passed)")
+
+        p = run_cli(["scenarios", "--filter", "pod/"])
+        assert p.returncode == 0 and "12/12 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter pod/ (12/12 passed)")
+
+        p = run_cli(["scenarios", "--gaps"])
+        assert p.returncode == 0 and "Recorded capability gaps (22):" in p.stdout and ":gap/walk-forward-is-oos-analysis" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --gaps (22 recorded capability gaps)")
 
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])

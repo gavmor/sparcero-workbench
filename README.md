@@ -53,14 +53,14 @@ One-click Light/Dark palette switch synced across Dear ImGui, ImPlot, and imnode
    Ops scripts and ingestion pipelines frequently receive an ISIN (`DE0007164600`) or ticker (`ASML`) and need the corresponding OpenFIGI and venue-specific tickers (`SAP` on `XETR`, `0NW4` on `XLON`, `SAPd` on `BCXE`). `sparcero-cli resolve <isin|ticker|name> --format edn` emits clean EDN maps directly to stdout without Python/JVM runtime dependencies.
 
 6. **Portable Teaching & Acceptance-Test Harness**
-   Because both executables are single-file Cosmopolitan APEs (Linux/macOS/Windows, `x86_64` + `aarch64`) that default to offline sample data and bundle a single-sourced 21-scenario `kit.scenarios` acceptance suite (`sparcero-cli scenarios`), workshops or onboarding teams can distribute one binary per platform with zero setup friction.
+   Because both executables are single-file Cosmopolitan APEs (Linux/macOS/Windows, `x86_64` + `aarch64`) that default to offline sample data and bundle a single-sourced 34-scenario `kit.scenarios` acceptance suite (`sparcero-cli scenarios`, including 12 practitioner-podcast backtesting workflow scenarios under `pod/` — see [Backtesting Methodology & GUI Blueprint](docs/backtesting-methodology.md)), workshops or onboarding teams can distribute one binary per platform with zero setup friction.
 
 ---
 
 ## Quickstart (No API Token Required)
 
 ```sh
-# 1. Run pure core unit tests + 21 kit.scenarios acceptance scenarios (host jank)
+# 1. Run pure core unit tests + 34 kit.scenarios acceptance scenarios (host jank)
 jank --module-path src:test:/path/to/cljn-cosmo/lib run-main sparcero.test-runner
 
 # 2. Build both fat APE binaries (x86_64 + aarch64)
@@ -69,6 +69,8 @@ jank --module-path src:test:/path/to/cljn-cosmo/lib run-main sparcero.test-runne
 # 3. CLI commands (offline sample mode)
 sh ./target/sparcero-cli.com scenarios
 sh ./target/sparcero-cli.com scenarios --filter transport
+sh ./target/sparcero-cli.com scenarios --filter pod/
+sh ./target/sparcero-cli.com scenarios --gaps
 sh ./target/sparcero-cli.com resolve DE0007164600
 sh ./target/sparcero-cli.com prices --base EUR
 sh ./target/sparcero-cli.com backtest --spec hypotheses/sap-vwap-reversion.edn --out results/sap-vwap.edn

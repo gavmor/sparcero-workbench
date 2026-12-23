@@ -26,7 +26,7 @@
 (defn- usage []
   (println "Sparcero Market Data Workbench CLI")
   (println "Usage:")
-  (println "  sparcero-cli scenarios [--filter <substr>]")
+  (println "  sparcero-cli scenarios [--filter <substr>] [--gaps]")
   (println "  sparcero-cli resolve <isin|ticker|name> [--mic XETR] [--format table|edn]")
   (println "  sparcero-cli prices [--pairs XETR:DE0007164600,XAMS:NL0010273215] [--base EUR] [--format table|edn]")
   (println "  sparcero-cli sync [--watchlist watchlist.edn] [--cache-dir data/cache]")
@@ -323,20 +323,26 @@
 ;; ---------- scenarios ----------
 
 (defn- cmd-scenarios [opts]
-  (let [flt     (:filter opts)
-        results (sc/run-catalog flt)
-        total   (count results)
-        ok?     (sc/report! results)
-        passed  (- total (count (sc/failures results)))]
-    (println (str "\nScenarios: " passed "/" total " passed"))
-    (cond
-      (zero? total) (do (println "Error: no scenarios matched filter" (pr-str flt))
-                        (exit! 2))
-      ok?           (exit! 0)
-      :else         (exit! 1))))
+  (if (:gaps opts)
+    (let [gaps (sc/recorded-gaps)]
+      (println (str "Recorded capability gaps (" (count gaps) "):"))
+      (doseq [g gaps]
+        (println " " g))
+      (exit! 0))
+    (let [flt     (:filter opts)
+          results (sc/run-catalog flt)
+          total   (count results)
+          ok?     (sc/report! results)
+          passed  (- total (count (sc/failures results)))]
+      (println (str "\nScenarios: " passed "/" total " passed"))
+      (cond
+        (zero? total) (do (println "Error: no scenarios matched filter" (pr-str flt))
+                          (exit! 2))
+        ok?           (exit! 0)
+        :else         (exit! 1)))))
 
 (defn -main [& args]
-  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :help})
+  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :gaps :help})
         token     (tx/getenv-str "SPARCERO_API_TOKEN")
         cache-dir (or (:cache-dir opts) "data/cache")]
     (cond

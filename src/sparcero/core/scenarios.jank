@@ -9,6 +9,7 @@
             [sparcero.core.backtest :as bt]
             [sparcero.core.experiment :as exp]
             [sparcero.core.model :as m]
+            [sparcero.core.podcast-scenarios :as pod]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]
@@ -317,10 +318,11 @@
     [:invalid {:code :ingest/unknown-command :cmd (:type cmd)}]))
 
 (def contexts
-  {:transport  transport-step
-   :market     market-step
-   :experiment experiment-step
-   :ingest     ingest-step})
+  (merge {:transport  transport-step
+          :market     market-step
+          :experiment experiment-step
+          :ingest     ingest-step}
+         pod/contexts))
 
 ;; ---------- Helper Synthetic Series for Deterministic Scenarios ----------
 
@@ -336,7 +338,7 @@
 
 ;; ---------- Single-Sourced Acceptance Scenario Catalog ----------
 
-(def catalog
+(def core-catalog
   [;; === Transport State Machine & UI Projection Laws ===
    {:name "transport/offline-sample-never-live"
     :context :transport
@@ -844,6 +846,9 @@
               (and (= :invalid (first r))
                    (= :ingest/unknown-command (:code (second r)))))}])
 
+(def catalog
+  (into core-catalog pod/catalog))
+
 ;; ---------- Runners ----------
 
 (defn select-scenarios
@@ -864,3 +869,6 @@
 
 (defn failures [results]
   (scenarios/failures results))
+
+(defn recorded-gaps []
+  (pod/recorded-gaps))
