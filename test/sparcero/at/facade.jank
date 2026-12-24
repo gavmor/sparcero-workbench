@@ -1,0 +1,139 @@
+(ns sparcero.at.facade
+  "GOOS ApplicationForAT facade over kit.test-driver (:ui/test-driver).
+   Translates domain-level actions into minimal GUI driver primitives
+   (step!, click!, type!, visible-widgets, screenshot!) with structured
+   diagnostic failures."
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [kit.test-driver :as td]
+            [sparcero.core.result :as r]))
+
+(defn- getenv-str [k]
+  (let [p (cpp/std.getenv (str k))]
+    (when (not (nil? p))
+      (let [s (str p)]
+        (when-not (str/blank? s) s)))))
+
+(defn- check!
+  "Unwraps [:ok val] or throws ex-info with structured widget diagnostics."
+  [res ctx-msg]
+  (if (r/ok? res)
+    (second res)
+    (throw (ex-info (str ctx-msg ": " (pr-str (second res)))
+                    {:result res}))))
+
+(defn start-studio!
+  "Launches sparcero-studio in --test-driver mode and steps initial settle frames.
+   Options:
+     :mock?     true (default, clears SPARCERO_API_TOKEN for offline sample mode)
+     :backend   :null (default, fast renderless) | :xvfb (OpenGL + screenshots)
+     :binary    path to test-driver-enabled Studio APE (default target/sparcero-studio-td.com)
+     :env       extra env map merged into subprocess environment"
+  [{:keys [mock? backend binary env]
+    :or   {mock? true env {}}}]
+  (let [bin   (or binary
+                  (getenv-str "SPARCERO_STUDIO_BIN")
+                  "./target/sparcero-studio-td.com")
+        bk    (or backend
+                  (when (= "xvfb" (getenv-str "SPARCERO_AT_BACKEND")) :xvfb)
+                  :null)
+        env'  (cond-> (into {} env)
+                mock? (assoc "SPARCERO_API_TOKEN" ""))
+        conn  (check! (td/connect-process! {:binary bin :backend bk :env env'})
+                      "Failed to launch Studio test-driver")]
+    (check! (td/step! 3) "Failed to settle initial Studio frames")
+    {:handle (:handle conn) :backend bk :binary bin}))
+
+(defn stop-studio!
+  "Cleanly shuts down the Studio test-driver process."
+  [{:keys [handle]}]
+  (td/disconnect-process! handle))
+
+(defn step!
+  "Advances Studio by `n` frames."
+  [_ctx n]
+  (check! (td/step! n) (str "Failed stepping " n " frames")))
+
+(defn open-tab!
+  "Clicks a top-level tab by visible label and steps 2 settle frames."
+  [_ctx tab]
+  (let [label (case tab
+                :explorer "Explorer"
+                :charts   "Charts"
+                :backtest "Backtest")]
+    (check! (td/click! label) (str "Tab not found: " label))
+    (check! (td/step! 2) "Failed to settle after tab switch")))
+
+(defn click!
+  "Clicks any visible widget by exact label and returns the click metadata."
+  [_ctx label]
+  (check! (td/click! label) (str "Widget not found: " label)))
+
+(defn type!
+  "Focuses widget by exact label, types text + Enter, and settles."
+  [_ctx label text]
+  (check! (td/type! label text) (str "Input widget not found: " label)))
+
+(defn visible-widgets
+  "Returns the vector of visible {:label :kind :x :y :w :h} maps in the current frame."
+  [_ctx]
+  (check! (td/visible-widgets) "Failed to read visible widgets"))
+
+(defn visible-labels
+  "Returns the set of visible widget labels in the current frame."
+  [ctx]
+  (->> (visible-widgets ctx)
+       (map :label)
+       set))
+
+(defn visible-labels-matching
+  "Returns visible widget labels containing any case-insensitive substring."
+  [ctx needles]
+  (let [lows (mapv str/lower-case needles)]
+    (->> (visible-widgets ctx)
+         (map :label)
+         (filter (fn [lbl]
+                   (let [l (str/lower-case (str lbl))]
+                     (some #(str/includes? l %) lows))))
+         vec)))
+
+(defn- select-combo!
+  "Opens a combo_search widget by label, clicks an option, and settles."
+  [ctx combo-label option-label settle-frames]
+  (click! ctx combo-label)
+  (step! ctx 1)
+  (click! ctx option-label)
+  (step! ctx settle-frames))
+
+(defn select-preset!
+  "Selects a preset instrument from Explorer's Presets selector."
+  [ctx preset-label]
+  (select-combo! ctx "Presets" preset-label 3))
+
+(defn select-venue!
+  "Selects a trading venue MIC from the Charts Venue selector."
+  [ctx mic]
+  (select-combo! ctx "Venue" mic 3))
+
+(defn select-currency!
+  "Selects a candle series currency ('Auto' or ISO code like 'EUR'/'GBP') on Charts."
+  [ctx ccy]
+  (select-combo! ctx "Currency" ccy 3))
+
+(defn select-range!
+  "Selects a MiFID II candle range preset ('1d', '5d', '30d', '90d', 'all')."
+  [ctx range-preset]
+  (select-combo! ctx "Range" range-preset 3))
+
+(defn select-fill-timing!
+  "Selects Backtest execution fill timing (:next-open or :same-close)."
+  [ctx timing-kw]
+  (let [lbl (case timing-kw
+              :next-open  "Next Open"
+              :same-close "Same Close (Legacy)")]
+    (select-combo! ctx "Fill Timing" lbl 3)))
+
+(defn screenshot!
+  "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
+  [_ctx path]
+  (td/screenshot! path))

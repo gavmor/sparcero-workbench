@@ -111,4 +111,17 @@
     (check! "Law 2: nil daily-pct projects em-dash" "—" (sm/project-daily-pct {:daily-pct nil}))
     (check! "Law 3: 0 trades -> Sharpe & Win Rate project N/A" true
             (and (= "N/A" (:value (nth kpi-strip 2)))
-                 (= "N/A" (:value (nth kpi-strip 4)))))))
+                 (= "N/A" (:value (nth kpi-strip 4)))))
+    ;; M5: Sharpe annualization basis + positions/closed/fills projection
+    (let [kpi-5m (sm/project-kpi-strip {:total-return-pct 3.65 :cagr-pct nil :sharpe 27.51
+                                        :annualization-factor 25200.0
+                                        :max-drawdown-pct 1.90 :win-rate-pct 50.0
+                                        :trade-count 3 :closed-trade-count 2 :fill-count 5})
+          kpi-1d (sm/project-kpi-strip {:total-return-pct 12.0 :cagr-pct 12.0 :sharpe 1.45
+                                        :annualization-factor 252.0
+                                        :max-drawdown-pct 4.2 :win-rate-pct 60.0
+                                        :trade-count 4 :closed-trade-count 4 :fill-count 8})]
+      (check! "M5: 5m Sharpe label surfaces annualization basis" "Sharpe (ann. 25200)" (:label (nth kpi-5m 2)))
+      (check! "M5: daily Sharpe label surfaces annualization basis" "Sharpe (ann. 252)" (:label (nth kpi-1d 2)))
+      (check! "M5: Trades projects positions + closed count" "3 (2 closed)" (:value (nth kpi-5m 5)))
+      (check! "M5: Fills projects total execution legs" "5" (:value (nth kpi-5m 6))))))

@@ -753,14 +753,17 @@
             :strategy {:name :expr :buy [:lt :c 0.0] :sell [:gt :c 0.0] :params {}}}
            {:type :exp/run :include-curves? false}]
     :expect (fn [s]
-              (let [kpis  (get-in s [:last-result :kpis])
-                    strip (into {} (map (juxt :label :value) (sm/project-kpi-strip kpis)))]
+              (let [kpis   (get-in s [:last-result :kpis])
+                    items  (sm/project-kpi-strip kpis)
+                    strip  (into {} (map (juxt :label :value) items))
+                    sharpe (some #(when (str/starts-with? (:label %) "Sharpe") (:value %)) items)]
                 (and (= 0 (:trade-count kpis))
                      (nil? (:sharpe kpis))
                      (nil? (:win-rate-pct kpis))
-                     (= "N/A" (get strip "Sharpe"))
+                     (= "N/A" sharpe)
                      (= "N/A" (get strip "Win Rate"))
-                     (= "0" (get strip "Trades")))))}
+                     (= "0" (get strip "Trades"))
+                     (= "0" (get strip "Fills")))))}
 
    {:name "experiment/invalid-params-rejected-state-preserved"
     :context :experiment

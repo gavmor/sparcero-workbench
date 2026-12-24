@@ -1,0 +1,43 @@
+(ns sparcero.at.walking-skeleton-test
+  (:require [clojure.test :refer [deftest is testing run-tests]]
+            [kit.test-driver :as td]
+            [sparcero.at.facade :as at]))
+
+(deftest studio-walking-skeleton-test
+  (testing "Studio launches headless, switches to Charts tab, verifies diagnostics, and exits cleanly"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :charts)
+        (let [labels (at/visible-labels ctx)]
+          (is (contains? labels "Charts")
+              (str "Expected Charts tab to remain visible; got: " labels))
+          (is (contains? labels "Interval")
+              (str "Expected Charts toolbar 'Interval' combo after tab switch; got: " labels))
+          (is (contains? labels "Range")
+              (str "Expected Charts toolbar 'Range' combo after tab switch; got: " labels)))
+
+        (testing "Missing widget label returns structured :widget-not-found with live visible labels"
+          (let [miss (td/click! "Nonexistent Button")]
+            (is (= :err (first miss)))
+            (is (= :widget-not-found (get-in miss [1 :code])))
+            (is (vector? (get-in miss [1 :visible])))
+            (is (some #(= "Charts" %) (get-in miss [1 :visible])))))
+
+        (testing "Backend-aware screenshot behavior"
+          (let [shot-path "/tmp/sparcero-walking-skeleton.png"
+                res       (at/screenshot! ctx shot-path)]
+            (if (= :xvfb (:backend ctx))
+              (do
+                (is (= :ok (first res)) (str "Expected Xvfb screenshot :ok, got: " (pr-str res)))
+                (is (= 1280 (get-in res [1 :width])))
+                (is (= 800 (get-in res [1 :height]))))
+              (do
+                (is (= :err (first res)) (str "Expected null-backend screenshot :err, got: " (pr-str res)))
+                (is (= :null-backend (get-in res [1 :code])))))))
+        (finally
+          (at/stop-studio! ctx))))))
+
+(defn -main [& _args]
+  (let [{:keys [fail error]} (run-tests 'sparcero.at.walking-skeleton-test)]
+    (when (pos? (+ (or fail 0) (or error 0)))
+      (cpp/std.exit 1))))

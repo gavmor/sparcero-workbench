@@ -103,6 +103,20 @@
 (def interval-options "1m,5m,15m,30m,1h,1d")
 (def range-options (str/join "," api/range-preset-order))
 (def strategy-options "sma-crossover,ema-crossover,vwap-reversion,buy-and-hold,expr")
+(def fill-timing-options "Next Open,Same Close (Legacy)")
+
+(defn- fill-timing->label [ft]
+  (if (= :same-close ft) "Same Close (Legacy)" "Next Open"))
+
+(defn- label->fill-timing [lbl]
+  (if (= "Same Close (Legacy)" lbl) :same-close :next-open))
+
+(defn- valid-currency-mode? [cm]
+  (and (vector? cm)
+       (or (= cm [:auto-dominant])
+           (and (= 2 (count cm))
+                (= :explicit (first cm))
+                (keyword? (second cm))))))
 
 (def initial-studio-state
   {:initialized?     false
@@ -116,6 +130,7 @@
    :inst-input       "DE0007164600 (SAP)"
    :inst-input-err   nil
    :selected-mic     "XETR"
+   :currency-mode    [:auto-dominant] ;; [:auto-dominant] | [:explicit <ccy-kw>]
    :auto-mic-for     nil       ;; ISIN waiting for auto-venue selection from live quotes
    :base-ccy         "EUR"
    :interval         "5m"
@@ -128,6 +143,7 @@
    :log-x?           false
    ;; Backtest params
    :strategy         "sma-crossover"
+   :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
    :fast-win         6.0
    :slow-win         18.0
    :z-band           0.006
@@ -154,6 +170,8 @@
      (and (map? st)
           (contains? #{:explorer :charts :backtest} (:active-tab st))
           (contains? api/range-presets (:range st))
+          (valid-currency-mode? (:currency-mode st))
+          (contains? #{:next-open :same-close} (:fill-timing st))
           (m/finite-num? (:initial-capital st))
           (pos? (double (:initial-capital st)))
           (m/finite-num? (:fee-bps st))
@@ -234,8 +252,12 @@
   (let [cs       (current-candle-series st)
         cs-warns (if cs (m/series-warnings cs) [])
         bt-warns (or (get-in st [:bt-result :warnings]) [])
+        ft-warns (if (= :same-close (:fill-timing st))
+                   [(r/warn :legacy-same-close-fills
+                            "Legacy same-close fills active (look-ahead bias possible). Switch Fill Timing to Next Open for realistic execution.")]
+                   [])
         {:keys [warnings]} (resolve-current-instrument st)]
-    (vec (distinct (r/merge-warnings cs-warns warnings bt-warns)))))
+    (vec (distinct (r/merge-warnings cs-warns warnings bt-warns ft-warns)))))
 
 ;; ---------- Reactive Plot Upload Observer (add-watch; zero 60Hz re-uploads) ----------
 
@@ -313,12 +335,13 @@
         mic    (keyword (:selected-mic st))
         intv   (:interval st)
         rng    (:range st)
+        cmode  (:currency-mode st)
         tx-atm (atom (:tx st))]
     (tx/dispatch! tx-atm
                   {:slot       :candles
                    :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :range rng :token token})
-                   :decoder-fn api/decode-mifid-candles
-                   :sample-fn  #(sample/load-sample-candles isin mic intv)
+                   :decoder-fn (fn [b p] (api/decode-mifid-candles b p {:currency-mode cmode}))
+                   :sample-fn  #(sample/load-sample-candles isin mic intv {:currency-mode cmode})
                    :token      token
                    :cache-dir  cache-dir})
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
@@ -330,6 +353,7 @@
         mic    (keyword (:selected-mic st))
         intv   (:interval st)
         rng    (:range st)
+        cmode  (:currency-mode st)
         tx-atm (atom (:tx st))]
     (tx/dispatch! tx-atm
                   {:slot       :fx
@@ -365,8 +389,8 @@
     (tx/dispatch! tx-atm
                   {:slot       :candles
                    :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :range rng :token token})
-                   :decoder-fn api/decode-mifid-candles
-                   :sample-fn  #(sample/load-sample-candles isin mic intv)
+                   :decoder-fn (fn [b p] (api/decode-mifid-candles b p {:currency-mode cmode}))
+                   :sample-fn  #(sample/load-sample-candles isin mic intv {:currency-mode cmode})
                    :token      token
                    :cache-dir  cache-dir})
     (when (str/blank? token)
@@ -485,7 +509,7 @@
   (let [st     @app-state
         cs     (current-candle-series st)
         candles (if cs (m/series-candles cs) [])
-        key-vec [(:strategy st) (long (:fast-win st)) (long (:slow-win st))
+        key-vec [(:strategy st) (:fill-timing st) (long (:fast-win st)) (long (:slow-win st))
                  (:z-band st) (:fee-bps st) (:slippage-bps st)
                  (:initial-capital st) (:base-ccy st) (:fx-hedged? st)
                  (count candles) (:t-sec (first candles)) (:c (last candles))]]
@@ -497,6 +521,7 @@
                             :fee-bps         (:fee-bps st)
                             :slippage-bps    (:slippage-bps st)
                             :fx-hedged?      (:fx-hedged? st)
+                            :fill-timing     (:fill-timing st)
                             :strategy        strat
                             :fast-win        (long (:fast-win st))
                             :slow-win        (long (:slow-win st))
@@ -538,6 +563,7 @@
                :inst-input     matched
                :inst-input-err nil
                :selected-mic   def-mic
+               :currency-mode  [:auto-dominant]
                :auto-mic-for   (when-not known? code))
         (dispatch-all-data!)))))
 
@@ -833,20 +859,69 @@
 
 ;; ---------- Tab 2: Trade & Candle Charts (ImPlot, reactive add-watch uploads) ----------
 
+(defn- available-venue-mics [st]
+  (let [cur-isin (selected-isin st)
+        {:keys [instrument]} (resolve-current-instrument st)
+        inst-d   (m/instrument-data instrument)
+        mq       (filter #(= cur-isin (:isin %))
+                         (or (get-in st [:tx :slots :mifid-quotes :data :valid]) []))
+        mics     (concat [(:selected-mic st)]
+                         (map (comp name :mic) mq)
+                         (map (comp name :mic) (or (:listings inst-d) [])))]
+    (vec (distinct (remove str/blank? mics)))))
+
+(defn- available-candle-currencies [st cs]
+  (let [meta-m  (when cs (m/series-meta cs))
+        sel-ccy (when-let [c (:selected-currency meta-m)] (name c))
+        dropped (map (comp name :currency) (or (:dropped-series meta-m) []))
+        exp-ccy (when (= :explicit (first (:currency-mode st)))
+                  (name (second (:currency-mode st))))
+        seen    (remove str/blank? (concat [sel-ccy exp-ccy] dropped))
+        extras  (if (seq seen) seen ["EUR" "GBP" "USD"])]
+    (vec (distinct (cons "Auto" extras)))))
+
+(defn- currency-mode->label [cmode]
+  (if (= :explicit (first cmode))
+    (name (second cmode))
+    "Auto"))
+
+(defn- label->currency-mode [lbl]
+  (if (or (str/blank? lbl) (= "Auto" lbl))
+    [:auto-dominant]
+    [:explicit (m/norm-ccy-kw lbl)]))
+
 (defn- render-charts-tab! [st]
   (let [cs       (current-candle-series st)
         candles  (if cs (m/series-candles cs) [])
         trades   (current-trades st)
-        vwap-res (venue/compute-vwap trades)]
+        vwap-res (venue/compute-vwap trades)
+        venues   (available-venue-mics st)
+        ccys     (available-candle-currencies st cs)
+        cur-ccy  (currency-mode->label (:currency-mode st))
+        act-ccy  (or (some-> cs m/series-meta :selected-currency name)
+                     (some-> (first candles) :currency name)
+                     "-")]
 
-    ;; Chart toolbar (Interval + Range Preset + Overlays)
-    (set-next-item-width 88.0)
+    ;; Chart toolbar (Venue + Currency + Interval + Range Preset + Overlays)
+    (set-next-item-width 74.0)
+    (let [mic' (combo-search "Venue" (:selected-mic st) (str/join "," venues))]
+      (when (not= mic' (:selected-mic st))
+        (swap! app-state assoc :selected-mic mic' :currency-mode [:auto-dominant])
+        (dispatch-candles-only!)))
+    (same-line)
+    (set-next-item-width 74.0)
+    (let [ccy' (combo-search "Currency" cur-ccy (str/join "," ccys))]
+      (when (not= ccy' cur-ccy)
+        (swap! app-state assoc :currency-mode (label->currency-mode ccy'))
+        (dispatch-candles-only!)))
+    (same-line)
+    (set-next-item-width 68.0)
     (let [intv' (combo-search "Interval" (:interval st) interval-options)]
       (when (not= intv' (:interval st))
         (swap! app-state assoc :interval intv')
         (dispatch-candles-only!)))
     (same-line)
-    (set-next-item-width 84.0)
+    (set-next-item-width 68.0)
     (let [rng' (combo-search "Range" (:range st) range-options)]
       (when (not= rng' (:range st))
         (swap! app-state assoc :range rng')
@@ -866,12 +941,15 @@
     (same-line)
     (let [l? (checkbox "Log-X" (:log-x? st))]
       (when (not= l? (:log-x? st)) (swap! app-state assoc :log-x? l?)))
-    (same-line)
+
     (text-colored 0.45 0.48 0.52
-                  (str "  Bars: " (count candles)
-                       "  Prints: " (count trades)
+                  (str "Venue: " (:selected-mic st)
+                       "  |  CCY: " act-ccy
+                       (when (= :explicit (first (:currency-mode st))) " (explicit)")
+                       "  |  Bars: " (count candles)
+                       "  |  Prints: " (count trades)
                        (r/reither (constantly "")
-                                  #(format "  Tape VWAP: {:.2f} {}" (double (:amount %)) (name (:currency %)))
+                                  #(format "  |  Tape VWAP: {:.2f} {}" (double (:amount %)) (name (:currency %)))
                                   vwap-res)))
 
     (when cs
@@ -883,7 +961,7 @@
           bar-w   (if (> (count candles) 1)
                     (* 0.65 (- (:t-sec (second candles)) (:t-sec (first candles))))
                     60.0)]
-      (when (begin-plot-axes (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) " " (:range st) ")")
+      (when (begin-plot-axes (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) " " (:range st) " " act-ccy ")")
                              -1.0 price-h "UTC Time" "Price" (not (:log-x? st)) (:log-x? st))
         (if (:show-candles? st)
           (plot-ohlc-candles "price" "OHLC" 0.35
@@ -945,7 +1023,7 @@
   (node-title-color 0.56 0.30 0.66)
   (node-begin 4 "4. Execution" 600.0 20.0)
   (node-input 41 "sig")
-  (text (format "next-open {:.0f}bps" (double (:fee-bps st))))
+  (text (format "{} {:.0f}bps" (name (:fill-timing st)) (double (:fee-bps st))))
   (node-output 42 "fills")
   (node-end)
   (node-title-color-pop)
@@ -972,18 +1050,24 @@
 
     (try
       (begin-child-bordered "bt-controls" left-w avail-h true)
-      (separator-text "Data Range")
-      (set-next-item-width -1.0)
-      (let [rng' (combo-search "##bt-range" (:range st) range-options)]
+      (separator-text "Data & Execution")
+      (set-next-item-width 155.0)
+      (let [rng' (combo-search "Range" (:range st) range-options)]
         (when (not= rng' (:range st))
           (swap! app-state assoc :range rng')
           (dispatch-candles-only!)))
 
-      (separator-text "Strategy")
-      (set-next-item-width -1.0)
-      (let [s' (combo-search "##strat" (:strategy st) strategy-options)]
+      (set-next-item-width 155.0)
+      (let [s' (combo-search "Strategy" (:strategy st) strategy-options)]
         (when (not= s' (:strategy st)) (swap! app-state assoc :strategy s')))
 
+      (set-next-item-width 155.0)
+      (let [ft-cur (fill-timing->label (:fill-timing st))
+            ft'    (combo-search "Fill Timing" ft-cur fill-timing-options)]
+        (when (not= ft' ft-cur)
+          (swap! app-state assoc :fill-timing (label->fill-timing ft'))))
+
+      (separator-text "Parameters")
       (let [fw (slider-double "Fast Win" (:fast-win st) 2.0 30.0)
             sw (slider-double "Slow Win" (:slow-win st) 5.0 60.0)
             zb (slider-double "VWAP Band" (:z-band st) 0.001 0.03)

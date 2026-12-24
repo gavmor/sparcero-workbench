@@ -1,0 +1,223 @@
+(ns sparcero.at.wave1-probe-test
+  "Blind GOOS acceptance probes for Wave 1 Studio scenarios (@O1, @O2, @O4).
+
+   Written strictly from docs/specs/wave-1.feature + sparcero.at.facade without
+   reading UI source code. Encodes the most natural, self-evident GUI
+   affordances a first-time quantitative trader would expect in Sparcero Studio.
+   Failing probes remain tagged :wip to expose UX / discoverability gaps."
+  (:require [clojure.string :as str]
+            [kit.test-driver :as td]
+            [sparcero.at.facade :as at]))
+
+;; ============================================================================
+;; Aspirational Domain-Level Helpers (First-Time Trader Mental Model)
+;; ============================================================================
+
+(defn- fail!
+  "Throws a structured acceptance probe failure capturing current visible widgets."
+  [ctx step expected details]
+  (let [vis (try (at/visible-widgets ctx) (catch cpp/jank.runtime.object_ref _ []))
+        vis-labels (mapv :label vis)]
+    (throw (ex-info (str "Probe assertion failed at [" step "]: expected " expected
+                         " — " details)
+                    {:step step
+                     :expected expected
+                     :details details
+                     :visible vis-labels
+                     :visible-widgets vis}))))
+
+(defn- require-label!
+  "Asserts that an exact widget label is currently visible."
+  [ctx step label]
+  (let [labels (at/visible-labels ctx)]
+    (when-not (contains? labels label)
+      (fail! ctx step (str "visible widget label " (pr-str label))
+             (str "label not present in current frame")))))
+
+(defn- labels-matching
+  "Returns visible widgets whose :label matches any case-insensitive substring."
+  [ctx substrings]
+  (let [needles (mapv str/lower-case substrings)]
+    (->> (at/visible-widgets ctx)
+         (filter (fn [{:keys [label]}]
+                   (let [low (str/lower-case (str label))]
+                     (some #(str/includes? low %) needles))))
+         vec)))
+
+(defn lookup-instrument!
+  "Enters a ticker or ISO-6166 ISIN into the unified toolbar instrument selector."
+  [ctx query]
+  (at/type! ctx "Instrument" query)
+  (at/step! ctx 3))
+
+(defn select-range!
+  "Selects a MiFID II candle range preset (e.g. '1d', '5d', '30d', '90d', 'all')
+   from the Charts 'Range' selector."
+  [ctx range-preset]
+  (at/click! ctx "Range")
+  (at/step! ctx 1)
+  (at/click! ctx range-preset)
+  (at/step! ctx 3))
+
+(defn select-venue!
+  "Selects a trading venue MIC (e.g. 'XLON', 'XETR', 'SINT') from the 'Venue' selector."
+  [ctx mic]
+  (at/click! ctx "Venue")
+  (at/step! ctx 1)
+  (at/click! ctx mic)
+  (at/step! ctx 2))
+
+(defn select-currency!
+  "Selects a candle display/series currency (e.g. 'Auto', 'GBP', 'EUR') from the
+   'Currency' selector."
+  [ctx currency]
+  (at/click! ctx "Currency")
+  (at/step! ctx 1)
+  (at/click! ctx currency)
+  (at/step! ctx 2))
+
+(defn configure-backtest-fill-timing!
+  "Configures Backtest order execution fill timing ('Next Open' default vs
+   legacy 'Same Close' opt-in)."
+  [ctx timing-label]
+  (at/click! ctx "Fill Timing")
+  (at/step! ctx 1)
+  (at/click! ctx timing-label)
+  (at/step! ctx 2))
+
+(defn load-local-csv!
+  "Loads a user-supplied local CSV/JSONL candle file in Backtest (recovery path
+   for unadjusted stock splits)."
+  [ctx file-path]
+  (at/type! ctx "CSV / JSONL Path" file-path)
+  (at/step! ctx 1)
+  (at/click! ctx "Load CSV")
+  (at/step! ctx 2))
+
+(defn visible-warnings
+  "Returns visible widgets that look like user-facing warnings, validation errors,
+   or data-trust banners."
+  [ctx]
+  (labels-matching ctx ["warning" "invalid" "isin" "split" "dropped" "error" "adjusted" "csv" "jsonl"]))
+
+(defn kpi-strip-labels
+  "Returns visible widgets belonging to the Backtest KPI strip."
+  [ctx]
+  (labels-matching ctx ["sharpe" "trade" "fill" "closed" "return" "drawdown" "win" "annual" "cagr"]))
+
+;; ============================================================================
+;; GOOS Expected-Red Ledger (Un-promoted Blind Probes, Preserved Verbatim)
+;;
+;; Promoted to sparcero.at.studio-acceptance-test:
+;;   - :o1-charts-range-and-currency      (promoted via M4)
+;;   - :o2-backtest-fill-timing-and-kpis  (promoted via M5)
+;;
+;; Policy (GOOS): Every entry below MUST stay red. If a future mutation turns
+;; one green, this runner exits non-zero on purpose to force deliberate
+;; promotion into studio_acceptance_test.jank and removal from this ledger.
+;; ============================================================================
+
+(def probes
+  [{:id :o1-azn-gbx-normalization-and-controls
+    :tags #{:O1 :studio :wip}
+    :scenario "@O1 Charts/Explorer: Switch instrument to AZN (GB0009895292), check GBX->GBP normalization & venue/currency controls"
+    :expected-affordance "'Instrument' input accepting 'GB0009895292', 'Venue' selector with 'XLON', 'Currency' selector showing normalized 'GBP' (not raw 'GBX')"
+    :run
+    (fn [ctx]
+      (lookup-instrument! ctx "GB0009895292")
+      (at/open-tab! ctx :charts)
+      (select-venue! ctx "XLON")
+      (require-label! ctx "check-currency-control" "Currency")
+      (let [gbp-widgets (labels-matching ctx ["gbp"])
+            gbx-widgets (labels-matching ctx ["gbx"])]
+        (when (empty? gbp-widgets)
+          (fail! ctx "check-gbp-normalization"
+                 "visible normalized 'GBP' currency indicator for AZN XLON"
+                 (str "no GBP indicator found; GBX matches=" (pr-str gbx-widgets))))))}
+
+   {:id :o2-backtest-local-csv-recovery
+    :tags #{:O2 :studio :wip}
+    :scenario "@O2 Backtest: Local CSV/JSONL data source affordance (recovery path for unadjusted stock splits)"
+    :expected-affordance "Backtest tab -> 'CSV / JSONL Path' input + 'Load CSV' button (or Data Source selector) for user-supplied split-adjusted candles"
+    :run
+    (fn [ctx]
+      (at/open-tab! ctx :backtest)
+      (load-local-csv! ctx "/tmp/nvda_adjusted.csv"))}
+
+   {:id :o4-arbitrary-eu-bond-isin-lookup
+    :tags #{:O4 :studio :wip}
+    :scenario "@O4 Explorer: Enter arbitrary valid EU bond ISIN (DE0001102580) & verify Explorer header + venue auto-selection"
+    :expected-affordance "Unified toolbar 'Instrument' input accepting 'DE0001102580', Explorer header updating to show 'DE0001102580', and 'Venue' auto-selecting an available bond MIC rather than 'XETR'"
+    :run
+    (fn [ctx]
+      (at/open-tab! ctx :explorer)
+      (lookup-instrument! ctx "DE0001102580")
+      (let [isin-widgets (labels-matching ctx ["DE0001102580"])
+            venue-widgets (labels-matching ctx ["SINT" "TGAT" "XDUS" "Venue"])]
+        (when (empty? isin-widgets)
+          (fail! ctx "verify-bond-header"
+                 "Explorer header containing 'DE0001102580'"
+                 "entered bond ISIN not reflected in visible Explorer widgets"))
+        (when (empty? venue-widgets)
+          (fail! ctx "verify-bond-venue-autoselect"
+                 "available bond venue MIC ('SINT'/'TGAT'/'XDUS') or 'Venue' selector"
+                 "no bond venue auto-selection visible"))))}
+
+   {:id :o4-invalid-isin-check-digit-rejection
+    :tags #{:O4 :studio :wip}
+    :scenario "@O4 Explorer: Enter check-digit-invalid ISIN (DE0001102589) & verify immediate inline :invalid-isin rejection with zero network errors"
+    :expected-affordance "Unified toolbar 'Instrument' input rejecting 'DE0001102589' immediately with inline 'Invalid ISIN' warning and zero HTTP/network error messages"
+    :run
+    (fn [ctx]
+      (at/open-tab! ctx :explorer)
+      (lookup-instrument! ctx "DE0001102589")
+      (let [warns (visible-warnings ctx)
+            low-warns (mapv #(str/lower-case (str (:label %))) warns)]
+        (when-not (some #(and (str/includes? % "invalid") (str/includes? % "isin")) low-warns)
+          (fail! ctx "verify-inline-invalid-isin"
+                 "inline validation warning containing 'invalid' and 'ISIN'"
+                 (str "visible warnings=" (pr-str warns))))
+        (when (some #(or (str/includes? % "http") (str/includes? % "network") (str/includes? % "timeout") (str/includes? % "404")) low-warns)
+          (fail! ctx "verify-zero-network-errors"
+                 "zero network/HTTP error messages on invalid ISIN"
+                 (str "unexpected network error in warnings=" (pr-str warns))))))}])
+
+;; ============================================================================
+;; Expected-Red Ledger Runner
+;; ============================================================================
+
+(defn- run-probe [{:keys [id tags scenario expected-affordance run]}]
+  (println "")
+  (println "========================================================================")
+  (println (str "LEDGER PROBE: " (name id) "  " (pr-str tags)))
+  (println (str "SCENARIO: " scenario))
+  (println (str "EXPECTED AFFORDANCE: " expected-affordance))
+  (let [ctx (at/start-studio! {:mock? true})]
+    (try
+      (run ctx)
+      (println "STATUS: UNEXPECTED-PASS (promotion required!)")
+      {:id id :status :unexpected-pass}
+      (catch cpp/jank.runtime.object_ref e
+        (let [msg (try (ex-message e) (catch cpp/jank.runtime.object_ref _ (str e)))]
+          (println "STATUS: EXPECTED-RED")
+          (println (str "ERROR: " msg))
+          {:id id :status :expected-red :error msg}))
+      (finally
+        (at/stop-studio! ctx)))))
+
+(defn -main [& _args]
+  (println "Running Wave 1 Blind GOOS Expected-Red Ledger...")
+  (let [results    (mapv run-probe probes)
+        expected-r (count (filter #(= :expected-red (:status %)) results))
+        unexpected (filterv #(= :unexpected-pass (:status %)) results)]
+    (println "")
+    (println "========================================================================")
+    (println (str "LEDGER SUMMARY: total=" (count results)
+                  " expected-red=" expected-r
+                  " unexpected-pass=" (count unexpected)))
+    (doseq [{:keys [id status]} results]
+      (println (str "  - " (name id) ": " (str/upper-case (name status)))))
+    (when (seq unexpected)
+      (println (str "PROMOTION REQUIRED: " (mapv :id unexpected)
+                    " turned green — promote to sparcero.at.studio-acceptance-test and remove from ledger."))
+      (cpp/std.exit 1))))

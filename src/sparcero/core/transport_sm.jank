@@ -267,12 +267,27 @@
     (format "{:+.2f}%" (double pct))
     "—"))
 
+(defn- format-sharpe-label [ann]
+  (if (and (number? ann) (pos? (double ann)))
+    (str "Sharpe (ann. " (long (+ (double ann) 0.5)) ")")
+    "Sharpe"))
+
+(defn- format-trades-value [kpis]
+  (let [tc (long (or (:trade-count kpis) 0))
+        cc (:closed-trade-count kpis)]
+    (if (and (pos? tc) (some? cc))
+      (str tc " (" (long cc) " closed)")
+      (str tc))))
+
 (defn project-kpi-strip
-  "Law 3: 0 trades -> Sharpe and Win Rate project 'N/A' instead of NaN."
+  "Law 3: 0 trades -> Sharpe and Win Rate project 'N/A' instead of NaN.
+   M5: Surfaces Sharpe annualization basis and round-trip positions vs closed/fills."
   [kpis]
   [{:label "Return"   :value (format "{:+.2f}%" (double (:total-return-pct kpis)))}
    {:label "CAGR"     :value (if-let [c (:cagr-pct kpis)] (format "{:+.2f}%" (double c)) "N/A")}
-   {:label "Sharpe"   :value (if-let [s (:sharpe kpis)] (format "{:.2f}" (double s)) "N/A")}
+   {:label (format-sharpe-label (:annualization-factor kpis))
+    :value (if-let [s (:sharpe kpis)] (format "{:.2f}" (double s)) "N/A")}
    {:label "Max DD"   :value (format "-{:.2f}%" (double (:max-drawdown-pct kpis)))}
    {:label "Win Rate" :value (if-let [w (:win-rate-pct kpis)] (format "{:.1f}%" (double w)) "N/A")}
-   {:label "Trades"   :value (str (:trade-count kpis))}])
+   {:label "Trades"   :value (format-trades-value kpis)}
+   {:label "Fills"    :value (str (long (or (:fill-count kpis) 0)))}])

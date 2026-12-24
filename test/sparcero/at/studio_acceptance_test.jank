@@ -1,0 +1,90 @@
+(ns sparcero.at.studio-acceptance-test
+  "Promoted GOOS GUI acceptance tests for Sparcero Studio (written strictly in
+   domain terms through sparcero.at.facade). Runs identically against both the
+   renderless null backend and Xvfb/OpenGL."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing run-tests]]
+            [sparcero.at.facade :as at]))
+
+(deftest m4-charts-venue-and-currency-selection-test
+  (testing "M4: Charts exposes Venue and Currency selectors, handles AZN XLON GBX->GBP dominant auto-selection and explicit EUR override"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (testing "Switch Charts venue MIC on SAP (XETR -> XPAR) and range (1d -> 90d)"
+          (at/open-tab! ctx :charts)
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Venue") "Expected Venue selector on Charts")
+            (is (contains? labels "Currency") "Expected Currency selector on Charts")
+            (is (contains? labels "Range") "Expected Range selector on Charts"))
+          (at/select-range! ctx "90d")
+          (at/select-venue! ctx "XPAR")
+          (is (seq (at/visible-labels-matching ctx ["Venue: XPAR"]))
+              (str "Expected status strip to reflect XPAR; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Venue:"])))))
+
+        (testing "Switch to AZN preset (GB0009895292), verify GBX->GBP auto-dominant + dropped-series warning, override to EUR, then reset to Auto"
+          (at/open-tab! ctx :explorer)
+          (at/select-preset! ctx "GB0009895292 (AZN)")
+          (at/open-tab! ctx :charts)
+          (is (seq (at/visible-labels-matching ctx ["CCY: GBP"]))
+              (str "Expected normalized GBP on AZN XLON; got: "
+                   (pr-str (at/visible-labels-matching ctx ["CCY:" "Bars:"]))))
+          (is (seq (at/visible-labels-matching ctx ["WARN: dropped-series"]))
+              "Expected monoidal amber :dropped-series warning for AZN XLON minority EUR bars")
+          (when (= :xvfb (:backend ctx))
+            (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-m4-charts-azn.png")))))
+
+          ;; Explicit override to minority EUR series (3 bars)
+          (at/select-currency! ctx "EUR")
+          (is (seq (at/visible-labels-matching ctx ["CCY: EUR (explicit)"]))
+              (str "Expected explicit EUR indicator; got: "
+                   (pr-str (at/visible-labels-matching ctx ["CCY:"]))))
+          (is (seq (at/visible-labels-matching ctx ["Bars: 3"]))
+              (str "Expected 3 EUR bars on explicit override; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Bars:"]))))
+
+          ;; Reset back to Auto -> restores 96 normalized GBP bars
+          (at/select-currency! ctx "Auto")
+          (is (seq (at/visible-labels-matching ctx ["CCY: GBP"]))
+              "Expected GBP restored after resetting Currency to Auto")
+          (is (seq (at/visible-labels-matching ctx ["Bars: 96"]))
+              "Expected 96 GBP bars restored after resetting Currency to Auto"))
+        (finally
+          (at/stop-studio! ctx))))))
+
+(deftest m5-backtest-fill-timing-and-kpi-transparency-test
+  (testing "M5: Backtest surfaces Sharpe annualization basis, round-trip Trades vs Fills, and Fill Timing toggle with legacy look-ahead caution"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+        (let [labels (at/visible-labels ctx)]
+          (is (contains? labels "Fill Timing") "Expected Fill Timing selector in Backtest controls")
+          (is (contains? labels "Fills") "Expected Fills column in KPI strip")
+          (is (seq (at/visible-labels-matching ctx ["Sharpe (ann. 24192)"]))
+              (str "Expected Sharpe annualization basis for 5m bars (96*252=24192); got: "
+                   (pr-str (at/visible-labels-matching ctx ["Sharpe"]))))
+          (is (seq (at/visible-labels-matching ctx ["closed)"]))
+              (str "Expected round-trip closed trade count in KPI strip; got: "
+                   (pr-str (at/visible-labels-matching ctx ["closed" "Trades"]))))
+          (is (empty? (at/visible-labels-matching ctx ["WARN: legacy-same-close-fills"]))
+              "Default Next Open execution must NOT show legacy look-ahead warning"))
+
+        (testing "Opting into Same Close (Legacy) surfaces amber look-ahead caution banner"
+          (at/select-fill-timing! ctx :same-close)
+          (is (seq (at/visible-labels-matching ctx ["WARN: legacy-same-close-fills"]))
+              (str "Expected legacy same-close caution banner; got: "
+                   (pr-str (at/visible-labels-matching ctx ["WARN:"]))))
+          (when (= :xvfb (:backend ctx))
+            (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-m5-backtest-legacy.png"))))))
+
+        (testing "Switching back to Next Open clears the legacy caution banner"
+          (at/select-fill-timing! ctx :next-open)
+          (is (empty? (at/visible-labels-matching ctx ["WARN: legacy-same-close-fills"]))
+              "Switching back to Next Open should clear legacy look-ahead warning"))
+        (finally
+          (at/stop-studio! ctx))))))
+
+(defn -main [& _args]
+  (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
+    (when (pos? (+ (or fail 0) (or error 0)))
+      (cpp/std.exit 1))))

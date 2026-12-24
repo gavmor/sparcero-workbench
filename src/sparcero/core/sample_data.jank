@@ -169,10 +169,15 @@
         t0   (- sample-as-of (* (double n) step))]
     {"interval" interval
      "fields"   ["t" "o" "h" "l" "c" "v" "n"]
-     "series"   [{"operatingVenue" (if (keyword? mic) (name mic) (str mic))
-                  "isin"           isin
-                  "currency"       (:ccy spec)
-                  "candles"        (synth-candle-rows (:base spec) t0 step n (:seed spec))}]}))
+     "series"   (cond-> [{"operatingVenue" (if (keyword? mic) (name mic) (str mic))
+                          "isin"           isin
+                          "currency"       (:ccy spec)
+                          "candles"        (synth-candle-rows (:base spec) t0 step n (:seed spec))}]
+                  (and (= isin "GB0009895292") (= mic :XLON))
+                  (conj {"operatingVenue" "XLON"
+                         "isin"           isin
+                         "currency"       "EUR"
+                         "candles"        (synth-candle-rows 137.40 (- sample-as-of (* 3.0 step)) step 3 9.2)}))}))
 
 (defn raw-mifid-trades-payload
   "Synthesizes realistic microsecond-timestamped MiFID II trades near the latest candles."
@@ -231,11 +236,14 @@
              identity
              (api/decode-fx-latest raw-fx-latest sample-provenance)))
 
-(defn load-sample-candles [isin mic interval]
-  (r/reither (fn [e] (throw (str "Sample candles failed to decode: " e)))
-             identity
-             (api/decode-mifid-candles (raw-mifid-candles-payload isin mic interval)
-                                       sample-provenance)))
+(defn load-sample-candles
+  ([isin mic interval] (load-sample-candles isin mic interval {}))
+  ([isin mic interval opts]
+   (r/reither (fn [_e] nil)
+              identity
+              (api/decode-mifid-candles (raw-mifid-candles-payload isin mic interval)
+                                        sample-provenance
+                                        opts))))
 
 (defn load-sample-trades [isin mic]
   (r/reither (constantly {:valid [] :errors []})
