@@ -13,14 +13,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   build:
-    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@feat/financial-plots-json
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@main
     with:
-      kit-ref: feat/financial-plots-json
       artifact-name: sparcero-workbench-apes
       test-command: |
         "$JANK_BIN" --module-path src:test:$KIT_DIR/lib run-main sparcero.test-runner

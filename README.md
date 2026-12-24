@@ -1,6 +1,6 @@
 # Sparcero Market Data Workbench
 
-Single-file portable Cosmopolitan APE CLI (`sparcero-cli.com`) and native Dear ImGui + ImPlot + imnodes desktop workbench (`sparcero-studio.com`) built on [`gavmor/cljn-cosmo`](https://github.com/gavmor/cljn-cosmo) (kit `0.4.1`, including `kit.scenarios` from `0.3.14`) for the four free [Sparcero](https://sparcero.com) market data APIs ([HN #50987780](https://news.ycombinator.com/item?id=50987780)):
+Single-file portable Cosmopolitan APE CLI (`sparcero-cli.com`) and native Dear ImGui + ImPlot + imnodes desktop workbench (`sparcero-studio.com`) built on [`gavmor/cljn-cosmo`](https://github.com/gavmor/cljn-cosmo) (kit `0.4.2`, including `kit.scenarios` from `0.3.14`) for the four free [Sparcero](https://sparcero.com) market data APIs ([HN #50987780](https://news.ycombinator.com/item?id=50987780)):
 
 - **EU & UK MiFID II Post-Trade** — 38 venues, 15m delayed, microsecond trade prints, candles, EOD
 - **US Equities (IEX)** — midquotes, intraday candles, daily `.jsonl` OHLCV history since 2016

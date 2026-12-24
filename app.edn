@@ -1,5 +1,5 @@
 {:app/name "sparcero-workbench"
- :kit/version "0.4.1"
+ :kit/version "0.4.2"
  :binaries
  [{:name "sparcero-cli"
    :kind :console
