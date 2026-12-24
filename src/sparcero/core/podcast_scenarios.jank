@@ -32,7 +32,8 @@
   [{:t-sec 1797900000.0 :o 10.0 :h 10.2 :l  9.8 :c 10.0 :v 10000.0 :currency :USD :mic :IEX}
    {:t-sec 1797900300.0 :o 10.0 :h 10.1 :l  9.0 :c  9.5 :v 12000.0 :currency :USD :mic :IEX}
    {:t-sec 1797900600.0 :o  9.6 :h 12.0 :l  9.5 :c 10.8 :v 18000.0 :currency :USD :mic :IEX}
-   {:t-sec 1797900900.0 :o 10.9 :h 11.3 :l 10.7 :c 11.0 :v 15000.0 :currency :USD :mic :IEX}])
+   {:t-sec 1797900900.0 :o 10.9 :h 11.3 :l 10.7 :c 11.0 :v 15000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797901200.0 :o 11.0 :h 11.2 :l 10.9 :c 11.1 :v 14000.0 :currency :USD :mic :IEX}])
 
 (defn- two-day-intraday-candles
   "Reconstructed 2-day intraday series (4 bars on day 1, 4 bars on day 2)
@@ -378,7 +379,9 @@
                          "close" 328.1 "volume" 41200000 "last_timestamp" 1797843600000000000}]}]
     ;; REPRESENTABLE: strict batch decoder rejects malformed OHLC bars before corrupting state
     :expect    (fn [s]
-                 (= 1 (count (get-in s [:iex-candles :valid]))))}
+                 (let [cs (:iex-candles s)]
+                   (and (m/candle-series? cs)
+                        (= 1 (count (m/series-candles cs))))))}
 
    {:name      "pod/lyop-e74-local-offline-reproducibility"
     :source    "LYoP E74 (19:36-20:27, 29:04) — Dave & Michael: local-first execution with zero SaaS dependency"
@@ -394,10 +397,12 @@
                  :sample-fn #(sample/load-sample-candles "DE0007164600" :XETR "5m")}]
     ;; REPRESENTABLE: with nil token, workbench runs 100% locally with zero outbound network effects
     :expect    (fn [s]
-                 (let [badge (sm/project-connection-badge (:token s) (:tx s))]
+                 (let [badge (sm/project-connection-badge (:token s) (:tx s))
+                       cs    (get-in s [:tx :slots :chart/candles :data])]
                    (and (empty? (:effects s))
                         (= :sample (:kind badge))
-                        (= 96 (count (get-in s [:tx :slots :chart/candles :data :valid]))))))}
+                        (m/candle-series? cs)
+                        (= 96 (count (m/series-candles cs))))))}
 
    {:name      "pod/lyop-e74-orb-gap-and-time-of-day-fields"
     :source    "LYoP E74 (34:34-37:03) — Michael: ORB starter skeleton requires prior close/gap %, time-of-day, OR high"
@@ -440,19 +445,19 @@
 
    {:name      "pod/bst-ep037-next-bar-open-no-lookahead"
     :source    "BST Ep. 037 & Ep. 003 — Cesar Alvarez: next-bar open execution eliminates same-bar close look-ahead"
-    :status    :gap
-    :gaps      [{:id 1 :code :gap/next-bar-open-execution
-                 :summary "step-bar fills at the signal bar's :c (look-ahead) instead of next bar's :o"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (next-open-gap-candles)}
                 {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
                 {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open}}
                 {:type :exp/run}]
-    ;; GAP #1: fills at bar 0's :c (100.5) instead of bar 1's :o (104.0)
+    ;; REPRESENTABLE (Wave 1 O2 closed Gap #1): fills at bar 1's :o (104.0) and bar 1's timestamp
     :expect    (fn [s]
-                 (let [fill-px (:price (first (get-in s [:last-result :trades])))]
-                   (< (cpp/fabs (- 100.5 fill-px)) 1e-6)))}
+                 (let [tr (first (get-in s [:last-result :trades]))]
+                   (and (< (cpp/fabs (- 104.0 (:price tr))) 1e-6)
+                        (< (cpp/fabs (- 1797986400.0 (:t-sec tr))) 1e-6))))}
 
    {:name      "pod/bst-ep037-stop-types-intraday-vs-eod"
     :source    "BST Ep. 037 — Cesar Alvarez: %/ATR/trailing stops with intraday-touch vs EOD-close evaluation"

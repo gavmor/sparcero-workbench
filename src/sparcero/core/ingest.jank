@@ -1,0 +1,201 @@
+(ns sparcero.core.ingest
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.schema :as schema]))
+
+;; Pure local BYO data ingest Anti-Corruption Layer (O3).
+;; Strictly independent of sparcero.core.api; shares `schema/candle-fields`
+;; with sparcero.core.export so export <-> ingest drift is impossible.
+;; Uses applicative accumulating validation (`r/validate-all`) + `m/->candle-series`
+;; so zero partial or unvalidated rows can ever reach backtest.jank.
+
+;; ---------- Pure RFC-4180 CSV Line Scanner (zero lookahead regex) ----------
+
+(defn split-csv-line
+  "Pure O(n) RFC-4180 CSV line parser handling quoted fields, embedded commas,
+   and doubled quotes (\"\")."
+  [line]
+  (let [n (count line)]
+    (loop [i 0, in-q? false, cur "", fields []]
+      (if (= i n)
+        (conj fields (str/trim cur))
+        (let [ch (nth line i)]
+          (cond
+            (and in-q? (= ch \"))
+            (if (and (< (inc i) n) (= (nth line (inc i)) \"))
+              (recur (+ i 2) true (str cur "\"") fields)
+              (recur (inc i) false cur fields))
+
+            in-q?
+            (recur (inc i) true (str cur ch) fields)
+
+            (= ch \")
+            (recur (inc i) true cur fields)
+
+            (= ch \,)
+            (recur (inc i) false "" (conj fields (str/trim cur)))
+
+            :else
+            (recur (inc i) false (str cur ch) fields)))))))
+
+;; ---------- Pure Flat JSON Object Parser (zero C++ FFI for host jank & scenarios) ----------
+
+(defn- skip-ws [s i n]
+  (loop [j i]
+    (if (and (< j n)
+             (let [c (nth s j)]
+               (or (= c \space) (= c \tab) (= c \return) (= c \newline))))
+      (recur (inc j))
+      j)))
+
+(defn- read-json-string [s start n]
+  (when (and (< start n) (= (nth s start) \"))
+    (loop [i (inc start), out ""]
+      (when (< i n)
+        (let [ch (nth s i)]
+          (cond
+            (= ch \")
+            [out (inc i)]
+
+            (= ch \\)
+            (when (< (inc i) n)
+              (let [esc (nth s (inc i))
+                    c   (case esc
+                          \" "\""
+                          \\ "\\"
+                          \/ "/"
+                          \n "\n"
+                          \r "\r"
+                          \t "\t"
+                          (str esc))]
+                (recur (+ i 2) (str out c))))
+
+            :else
+            (recur (inc i) (str out ch))))))))
+
+(defn- read-json-value [s start n]
+  (let [i (skip-ws s start n)]
+    (when (< i n)
+      (let [ch (nth s i)]
+        (cond
+          (= ch \")
+          (read-json-string s i n)
+
+          :else
+          (let [end (loop [j i]
+                      (if (and (< j n)
+                               (let [c (nth s j)]
+                                 (and (not= c \,) (not= c \}) (not= c \space)
+                                      (not= c \tab) (not= c \return) (not= c \newline))))
+                        (recur (inc j))
+                        j))
+                tok (subs s i end)]
+            (cond
+              (= tok "null")  [nil end]
+              (= tok "true")  [true end]
+              (= tok "false") [false end]
+              :else
+              (when-let [num (m/parse-double-str tok)]
+                [num end]))))))))
+
+(defn parse-flat-json-object
+  "Pure parser for flat JSON object lines (JSONL candle records).
+   Returns [:ok {kw val ...}] or [:err {:code :json-parse ...}]."
+  [line]
+  (let [s (str/trim (or line ""))
+        n (count s)
+        i (skip-ws s 0 n)]
+    (if-not (and (< i n) (= (nth s i) \{))
+      (r/err :json-parse :jsonl "Expected JSON object starting with '{'")
+      (let [j0 (skip-ws s (inc i) n)]
+        (if (and (< j0 n) (= (nth s j0) \}))
+          (r/ok {})
+          (loop [pos j0, acc {}]
+            (let [k-res (read-json-string s pos n)]
+              (if-not k-res
+                (r/err :json-parse :jsonl "Malformed JSON key")
+                (let [[k p1] k-res
+                      p2     (skip-ws s p1 n)]
+                  (if-not (and (< p2 n) (= (nth s p2) \:))
+                    (r/err :json-parse :jsonl (str "Expected ':' after key \"" k "\""))
+                    (let [v-res (read-json-value s (inc p2) n)]
+                      (if-not v-res
+                        (r/err :json-parse :jsonl (str "Malformed JSON value for key \"" k "\""))
+                        (let [[v p3] v-res
+                              p4     (skip-ws s p3 n)
+                              acc'   (assoc acc (keyword (str/lower-case k)) v)]
+                          (cond
+                            (and (< p4 n) (= (nth s p4) \,))
+                            (recur (skip-ws s (inc p4) n) acc')
+
+                            (and (< p4 n) (= (nth s p4) \}))
+                            (let [p5 (skip-ws s (inc p4) n)]
+                              (if (= p5 n)
+                                (r/ok acc')
+                                (r/err :json-parse :jsonl "Trailing characters after JSON object")))
+
+                            :else
+                            (r/err :json-parse :jsonl "Expected ',' or '}' in JSON object")))))))))))))))
+
+;; ---------- Shared Normalization & Validation Transducer ----------
+
+(defn candle-ingest-xf
+  "Shared schema-driven normalization + smart-constructor transducer.
+   Projects raw rows through `schema/candle-fields` -> `m/->candle` and tags
+   every failure (including JSON parse failures) with 1-based :line."
+  [opts]
+  (map (fn [{:keys [line raw parse-err]}]
+         (if parse-err
+           [:err (assoc parse-err :line line)]
+           (let [norm (schema/project-decode schema/candle-fields raw opts)
+                 res  (m/->candle norm)]
+             (if (r/ok? res)
+               res
+               [:err (assoc (second res) :line line)]))))))
+
+;; ---------- Pure CSV & JSONL Entrypoints (returning :sparcero/candle-series) ----------
+
+(defn parse-csv-candles
+  "Purely parses RFC-4180 CSV text into [:ok [:sparcero/candle-series ...]]
+   or [:err {:code :validation-failed :errors [...]}] accumulating ALL row errors."
+  ([csv-text] (parse-csv-candles csv-text {}))
+  ([csv-text opts]
+   (let [lines (->> (str/split-lines (or csv-text ""))
+                    (map-indexed (fn [idx s] {:line (inc idx) :text (str/trim s)}))
+                    (remove #(str/blank? (:text %)))
+                    vec)]
+     (if (< (count lines) 2)
+       (r/err :empty-input :csv "CSV must contain a header row and at least one data row")
+       (let [headers (mapv (comp keyword str/lower-case)
+                           (split-csv-line (:text (first lines))))
+             rows    (map (fn [{:keys [line text]}]
+                            {:line line
+                             :raw  (zipmap headers (split-csv-line text))})
+                          (rest lines))]
+         (r/rbind (r/validate-all (candle-ingest-xf opts) rows)
+                  (fn [valid]
+                    (m/->candle-series valid {:source :local :format :csv :warnings []}))))))))
+
+(defn parse-jsonl-candles
+  "Purely parses JSONL candle lines into [:ok [:sparcero/candle-series ...]]
+   or [:err {:code :validation-failed :errors [...]}].
+   Optional `parse-json-fn` defaults to pure `parse-flat-json-object`."
+  ([jsonl-text] (parse-jsonl-candles jsonl-text {}))
+  ([jsonl-text opts] (parse-jsonl-candles jsonl-text parse-flat-json-object opts))
+  ([jsonl-text parse-json-fn opts]
+   (let [lines (->> (str/split-lines (or jsonl-text ""))
+                    (map-indexed (fn [idx s] {:line (inc idx) :text (str/trim s)}))
+                    (remove #(str/blank? (:text %)))
+                    vec)]
+     (if (empty? lines)
+       (r/err :empty-input :jsonl "JSONL file contains no candle records")
+       (let [rows (map (fn [{:keys [line text]}]
+                         (let [res (parse-json-fn text)]
+                           (if (r/ok? res)
+                             {:line line :raw (second res)}
+                             {:line line :parse-err (second res)})))
+                       lines)]
+         (r/rbind (r/validate-all (candle-ingest-xf opts) rows)
+                  (fn [valid]
+                    (m/->candle-series valid {:source :local :format :jsonl :warnings []}))))))))

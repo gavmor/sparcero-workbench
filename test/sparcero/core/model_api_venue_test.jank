@@ -2,6 +2,8 @@
   (:include "cmath")
   (:require [clojure.string :as str]
             [sparcero.core.api :as api]
+            [sparcero.core.export :as export]
+            [sparcero.core.ingest :as ingest]
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
@@ -22,13 +24,28 @@
             (let [[ta va] (m/add-money m1 m3)]
               (and (= :ok ta) (= :GBP (:currency va)) (approx= 168.40 (:amount va))))))
 
-  ;; 2. OHLC invariant enforcement
-  (check! "valid candle passes" true
-          (r/ok? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})))
-  (check! "low > open rejected" true
-          (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 101.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})))
-  (check! "negative volume rejected" true
-          (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v -1.0 :currency :EUR :mic :XETR})))
+  ;; 2. OHLC invariant enforcement & tagged :sparcero/candle-series smart constructor
+  (let [c-ok (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})]
+    (check! "valid candle passes" true (r/ok? c-ok))
+    (check! "low > open rejected" true
+            (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 101.0 :c 102.0 :v 500.0 :currency :EUR :mic :XETR})))
+    (check! "negative volume rejected" true
+            (r/err? (m/->candle {:t-sec 1797960000.0 :o 100.0 :h 105.0 :l 98.0 :c 102.0 :v -1.0 :currency :EUR :mic :XETR})))
+    (check! "empty candle series rejected" true (r/err? (m/->candle-series [])))
+    (check! "valid candle series tagged" true
+            (let [[ts cs] (m/->candle-series [(second c-ok)])]
+              (and (= :ok ts) (m/candle-series? cs) (= 1 (count (m/series-candles cs)))))))
+
+  ;; 2b. ISO-6166 ISIN smart constructor & tagged-union Instrument
+  (check! "valid German Bund ISIN passes Luhn" true (r/ok? (m/->isin "DE0001102580")))
+  (check! "valid SAP ISIN passes Luhn" true (r/ok? (m/->isin "DE0007164600")))
+  (check! "bad check-digit ISIN rejected" true (r/err? (m/->isin "DE0001102589")))
+  (check! "malformed ISIN rejected" true (r/err? (m/->isin "NOT-AN-ISIN")))
+  (check! "fixed-income instrument succeeds without ticker" true
+          (let [[t inst] (m/->fixed-income {:isin "DE0001102580" :name "BUND" :venues [:SINT :TGAT]})]
+            (and (= :ok t) (= :fixed-income (m/instrument-asset-class inst)) (= :SINT (m/default-venue-mic inst)))))
+  (check! "equity instrument rejects blank ticker" true
+          (r/err? (m/->equity {:isin "DE0007164600" :ticker "" :venues [:XETR]})))
 
   ;; 3. Quote daily-pct nil when pcp absent or 0
   (let [[_ q-nil]  (m/->quote {:symbol "SAP" :isin "DE0007164600" :mic :XETR :price-amt 180.0 :currency :EUR :pcp-amt nil :t-sec 100.0})
@@ -38,15 +55,21 @@
     (check! "zero pcp -> nil daily-pct" nil (:daily-pct q-zero))
     (check! "valid pcp -> +10% daily-pct" true (approx= 10.0 (:daily-pct q-ok))))
 
-  ;; 4. API endpoint contracts: trailing slash, auth isolation, exact params
+  ;; 4. API endpoint contracts: trailing slash, auth isolation, exact params & range presets
   (let [r-mifid (api/req-mifid-last-prices {:pairs [{:mic :XETR :isin "DE0007164600"}] :token "tok"})
-        r-cand  (api/req-mifid-candles {:isin "DE0007164600" :mic :XETR :interval "5m" :token "tok"})
+        r-cand  (api/req-mifid-candles {:isin "DE0007164600" :mic :XETR :interval "5m" :range "30d" :token "tok"})
+        r-all   (api/req-mifid-candles {:isin "DE0007164600" :mic :XETR :interval "5m" :range "all" :token "tok"})
         r-iex   (api/req-iex-midquote {:tickers ["AAPL" "MSFT"] :token "tok"})
         r-jsonl (api/req-iex-ohlcv-jsonl {:ticker "AAPL" :token "tok"})
         r-fx    (api/req-fx-latest {:base :EUR :token "tok"})]
     (check! "MiFID last-prices trailing slash" true (str/ends-with? (:url r-mifid) "/cgi/last-prices-pc/"))
     (check! "MiFID uses Bearer header" "Bearer tok" (get-in r-mifid [:headers "Authorization"]))
-    (check! "MiFID candles uses operatingVenue" "XETR" (get-in r-cand [:query "operatingVenue"]))
+    (check! "MiFID candles uses operatingVenue + range preset" true
+            (and (= "XETR" (get-in r-cand [:query "operatingVenue"]))
+                 (= "30d" (get-in r-cand [:query "range"]))))
+    (check! "MiFID candles range=all maps to from=2025-09-01" true
+            (and (= "2025-09-01" (get-in r-all [:query "from"]))
+                 (nil? (get-in r-all [:query "range"]))))
     (check! "IEX uses query api_key, never Bearer" true
             (and (= "tok" (get-in r-iex [:query "api_key"]))
                  (nil? (get-in r-iex [:headers "Authorization"]))
@@ -67,9 +90,11 @@
     (check! "sample MiFID quotes zero errors" true (and (pos? (count (:valid mq))) (empty? (:errors mq))))
     (check! "sample IEX quotes zero errors"   true (and (= 4 (count (:valid iq))) (empty? (:errors iq))))
     (check! "sample FX rates zero errors"     true (and (>= (count (:valid fx)) 6) (empty? (:errors fx))))
-    (check! "sample candles zero errors"      true (and (= 96 (count (:valid cs))) (empty? (:errors cs))))
+    (check! "sample candles returns :sparcero/candle-series" true
+            (and (m/candle-series? cs) (= 96 (count (m/series-candles cs))) (empty? (:errors (m/series-meta cs)))))
     (check! "sample trades zero errors"       true (and (= 54 (count (:valid ts))) (empty? (:errors ts))))
-    (check! "sample instruments decoded"      5 (count insts))
+    (check! "sample instruments decoded as tagged :sparcero/instrument" true
+            (and (= 5 (count insts)) (every? m/instrument? insts)))
 
     ;; 6. Cross-venue comparison with GBX normalization (ASML on XAMS EUR + XLON GBX)
     (let [fx-idx (venue/build-fx-index (:valid fx))
@@ -77,14 +102,17 @@
           cmp     (venue/compare-venues fx-idx :EUR asml-qs)
           multi   (venue/compare-venues fx-idx :EUR (:valid mq))]
       (check! "ASML 4 venues compared" 4 (:venue-count cmp))
-      ;; XLON was 72150 GBX -> 721.50 GBP -> ~837.01 EUR (spread should be < 20 bps, NOT 100x!)
       (check! "GBX normalization prevents 100x spread illusion" true
               (and (some? (:spread-bps cmp)) (< (:spread-bps cmp) 50.0)))
       (check! "multi-ISIN comparison omits bogus spread-bps" nil (:spread-bps multi)))
 
-    ;; 7. UTC epoch -> ISO date & MiFID transactions request contract
+    ;; 7. UTC epoch <-> ISO-8601 round-trip & MiFID transactions request contract
     (check! "epoch-sec->iso-date 2026-12-22" "2026-12-22" (m/epoch-sec->iso-date 1797960000.0))
     (check! "epoch-sec->iso-date leap day 2024-02-29" "2024-02-29" (m/epoch-sec->iso-date 1709164800.0))
+    (check! "epoch-sec->iso-utc & iso->epoch-sec round-trip" true
+            (let [s (m/epoch-sec->iso-utc 1797960000.0)]
+              (and (= "2026-12-22T17:20:00Z" s)
+                   (approx= 1797960000.0 (m/iso->epoch-sec s)))))
     (let [r-tx (api/req-mifid-transactions {:isin "DE0007164600" :mic :XETR :date "2026-12-22" :token "tok"})]
       (check! "MiFID transactions endpoint + params" true
               (and (str/ends-with? (:url r-tx) "/cgi/transactions/")
@@ -92,11 +120,17 @@
                    (= "XETR" (get-in r-tx [:query "operatingVenue"]))
                    (= "Bearer tok" (get-in r-tx [:headers "Authorization"])))))
 
-    ;; 8. VWAP & decimation
+    ;; 8. VWAP, decimation & O3 export/ingest shared schema round-trip
     (let [[tv vwap] (venue/compute-vwap (:valid ts))
-          decimated (venue/decimate-points (:valid cs) 20)]
+          bars      (m/series-candles cs)
+          decimated (venue/decimate-points bars 20)
+          [te csv-s] (export/export-rows :csv :candles cs)
+          [ti cs2]   (ingest/parse-csv-candles csv-s)]
       (check! "VWAP succeeds" true (and (= :ok tv) (pos? (:amount vwap)) (= :EUR (:currency vwap))))
       (check! "decimation preserves endpoints & cap" true
               (and (= 20 (count decimated))
-                   (= (first (:valid cs)) (first decimated))
-                   (= (last (:valid cs)) (last decimated)))))))
+                   (= (first bars) (first decimated))
+                   (= (last bars) (last decimated))))
+      (check! "export -> ingest CSV round-trip preserves bar count" true
+              (and (= :ok te) (= :ok ti) (m/candle-series? cs2)
+                   (= (count bars) (count (m/series-candles cs2))))))))

@@ -1,0 +1,509 @@
+(ns sparcero.core.wave1-scenarios
+  "Executable Wave 1 acceptance scenarios (O1-O4) matching docs/specs/wave-1.feature,
+   single-sourced in kit.scenarios for host jank CI and sparcero-cli.com."
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.backtest :as bt]
+            [sparcero.core.export :as export]
+            [sparcero.core.ingest :as ingest]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.venue :as venue]))
+
+(defn- approx=
+  ([a b] (approx= a b 1e-5))
+  ([a b eps] (<= (cpp/fabs (- (double a) (double b))) eps)))
+
+(defn- mk-mifid-bars [n base t0 dt]
+  (mapv (fn [i]
+          (let [t (+ (double t0) (* (double i) (double dt)))
+                p (double base)]
+            [t p (+ p 0.5) (- p 0.5) p 100.0 5]))
+        (range n)))
+
+(defn- mk-candle-series-strict [raw-rows]
+  (let [res (r/rbind (r/validate-all (map m/->candle) raw-rows)
+                     #(m/->candle-series % {:warnings []}))]
+    (when (r/err? res)
+      (throw (str "Invalid test candle fixture: " (second res))))
+    (second res)))
+
+(defn- build-multi-day-5m-raw
+  "5-day 5m series with 100 bars/day (500 bars) and gentle oscillation for active trades."
+  []
+  (vec
+   (for [d (range 5)
+         b (range 100)]
+     (let [t (+ 1797500000.0 (* (double d) 86400.0) (* (double b) 300.0))
+           idx (+ (* d 100) b)
+           p (+ 100.0 (* 0.08 (double idx)) (* 4.0 (cpp/sin (* 0.18 (double idx)))))]
+       {:t-sec t :o p :h (+ p 0.5) :l (- p 0.5) :c (+ p 0.1)
+        :v 1000.0 :currency :EUR :mic :XETR}))))
+
+(defn- build-daily-raw [n]
+  (mapv (fn [i]
+          (let [t (+ 1790000000.0 (* (double i) 86400.0))
+                p (+ 100.0 (* 0.5 (double i)) (* 3.0 (cpp/sin (* 0.4 (double i)))))]
+            {:t-sec t :o p :h (+ p 1.0) :l (- p 1.0) :c (+ p 0.2)
+             :v 50000.0 :currency :EUR :mic :XETR}))
+        (range n)))
+
+(defn build-catalog
+  [{:keys [experiment ingest transport market]}]
+  [;; ==================== O1 — MiFID II Multi-Day Range & Dominant Currency ====================
+   {:name "wave1/o1-dominant-currency-azn-xlon"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-candles
+            :currency-mode [:auto-dominant]
+            :raw {"interval" "5m"
+                  "series" [{"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "EUR"
+                             "candles" (mk-mifid-bars 2 137.0 1797900000.0 300.0)}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "GBP"
+                             "candles" (vec (reverse (mk-mifid-bars 516 118.4 1797800000.0 300.0)))}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "SEK"
+                             "candles" (mk-mifid-bars 1 1580.0 1797900000.0 300.0)}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "USD"
+                             "candles" (mk-mifid-bars 4 150.0 1797900000.0 300.0)}]}}]
+    :expect (fn [s]
+              (let [cs       (:mifid-candles s)
+                    bars     (m/series-candles cs)
+                    meta-m   (m/series-meta cs)
+                    warns    (m/series-warnings cs)
+                    drop-w   (first (filter #(= :dropped-series (:code %)) warns))
+                    dropped  (get-in drop-w [:meta :dropped])
+                    ts       (map :t-sec bars)]
+                (and (m/candle-series? cs)
+                     (= 516 (count bars))
+                     (every? #(= :GBP (:currency %)) bars)
+                     (apply <= ts)
+                     (= :GBP (:selected-currency meta-m))
+                     (some? drop-w)
+                     (= [{:currency :EUR :bar-count 2}
+                         {:currency :SEK :bar-count 1}
+                         {:currency :USD :bar-count 4}]
+                        dropped))))}
+
+   {:name "wave1/o1-explicit-currency-mode-eur"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-candles
+            :currency-mode [:explicit :EUR]
+            :raw {"interval" "5m"
+                  "series" [{"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "EUR"
+                             "candles" (mk-mifid-bars 2 137.0 1797900000.0 300.0)}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "GBP"
+                             "candles" (mk-mifid-bars 516 118.4 1797800000.0 300.0)}]}}]
+    :expect (fn [s]
+              (let [cs     (:mifid-candles s)
+                    bars   (m/series-candles cs)
+                    drop-w (first (filter #(= :dropped-series (:code %)) (m/series-warnings cs)))]
+                (and (m/candle-series? cs)
+                     (= 2 (count bars))
+                     (every? #(= :EUR (:currency %)) bars)
+                     (= [{:currency :GBP :bar-count 516}] (get-in drop-w [:meta :dropped])))))}
+
+   {:name "wave1/o1-equal-count-tie-deterministic"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-candles
+            :currency-mode [:auto-dominant]
+            :raw {"interval" "5m"
+                  "series" [{"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "USD"
+                             "candles" (mk-mifid-bars 10 150.0 1797900000.0 300.0)}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "EUR"
+                             "candles" (mk-mifid-bars 10 137.0 1797900000.0 300.0)}]}}]
+    :expect (fn [s]
+              (let [bars (m/series-candles (:mifid-candles s))]
+                (and (= 10 (count bars))
+                     (every? #(= :EUR (:currency %)) bars))))}
+
+   {:name "wave1/o1-gbx-normalizes-at-ingress-before-grouping"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-candles
+            :currency-mode [:auto-dominant]
+            :raw {"interval" "5m"
+                  "series" [{"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "GBX"
+                             "candles" (mk-mifid-bars 20 11840.0 1797900000.0 300.0)}
+                            {"operatingVenue" "XLON" "isin" "GB0009895292" "currency" "GBP"
+                             "candles" (mk-mifid-bars 5 118.40 1797910000.0 300.0)}]}}]
+    :expect (fn [s]
+              (let [cs   (:mifid-candles s)
+                    bars (m/series-candles cs)]
+                (and (= 25 (count bars))
+                     (every? #(= :GBP (:currency %)) bars)
+                     (every? #(approx= 118.40 (:c %) 0.1) bars)
+                     (empty? (m/series-warnings cs)))))}
+
+   {:name "wave1/o1-range-presets-canonical-query"
+    :context :transport
+    :init transport
+    :cmds [{:type :tx/set-token :token "tok-o1"}
+           {:type :tx/dispatch :slot :r/1d  :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "1d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/dispatch :slot :r/5d  :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "5d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/dispatch :slot :r/30d :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "30d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/dispatch :slot :r/90d :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "90d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/dispatch :slot :r/all :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "all"}
+            :decoder-fn api/decode-mifid-candles}]
+    :expect (fn [s]
+              (and (= "1d"  (get-in s [:requests :r/1d  :query "range"]))
+                   (= "5d"  (get-in s [:requests :r/5d  :query "range"]))
+                   (= "30d" (get-in s [:requests :r/30d :query "range"]))
+                   (= "90d" (get-in s [:requests :r/90d :query "range"]))
+                   (= "2025-09-01" (get-in s [:requests :r/all :query "from"]))
+                   (nil? (get-in s [:requests :r/all :query "range"]))))}
+
+   {:name "wave1/o1-studio-range-switch-cancels-inflight"
+    :context :transport
+    :init transport
+    :cmds [{:type :tx/set-token :token "tok-o1"}
+           {:type :tx/dispatch :slot :candles :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "1d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/started :slot :candles :handle 51}
+           {:type :tx/dispatch :slot :candles :req-fn api/req-mifid-candles
+            :req-params {:isin "DE0007164600" :mic :XETR :interval "5m" :range "30d"}
+            :decoder-fn api/decode-mifid-candles}
+           {:type :tx/started :slot :candles :handle 52}]
+    :expect (fn [s]
+              (let [cancels (filter #(= :net/cancel-and-release (first %)) (:effects s))]
+                (and (= 1 (count cancels))
+                     (= 51 (second (first cancels)))
+                     (= "30d" (get-in s [:requests :candles :query "range"])))))}
+
+   ;; ==================== O2 — Core Backtest Math & Realism Hygiene ====================
+   {:name "wave1/o2-next-open-default-closes-gap-1"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797986400.0 :o 104.0 :h 105.0 :l 103.5 :c 104.5 :v 12000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798072800.0 :o 104.6 :h 106.0 :l 104.0 :c 105.5 :v 11000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798159200.0 :o 105.6 :h 107.0 :l 105.0 :c 106.5 :v 13000.0 :currency :EUR :mic :XETR}]}
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [tr (first (get-in s [:last-result :trades]))]
+                (and (approx= 104.0 (:price tr))
+                     (approx= 1797986400.0 (:t-sec tr)))))}
+
+   {:name "wave1/o2-final-bar-signal-no-fabricated-fill"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.0 :c 100.0 :v 1000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797986400.0 :o 110.0 :h 111.0 :l 109.0 :c 110.0 :v 1000.0 :currency :EUR :mic :XETR}]}
+           {:type :exp/set-strategy :strategy {:name :expr :buy [:gt :c 105.0] :sell [:lt :c 50.0] :params {}}}
+           {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [kpis (get-in s [:last-result :kpis])]
+                (and (zero? (:fill-count kpis))
+                     (zero? (:trade-count kpis)))))}
+
+   {:name "wave1/o2-same-close-legacy-opt-in"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797986400.0 :o 104.0 :h 105.0 :l 103.5 :c 104.5 :v 12000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798072800.0 :o 104.6 :h 106.0 :l 104.0 :c 105.5 :v 11000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798159200.0 :o 105.6 :h 107.0 :l 105.0 :c 106.5 :v 13000.0 :currency :EUR :mic :XETR}]}
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :same-close}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (approx= 100.5 (:price (first (get-in s [:last-result :trades])))))}
+
+   {:name "wave1/o2-algebraic-laws-no-lookahead-and-conservation"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+           {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [cs1     (:candles s)
+                    bars1   (m/series-candles cs1)
+                    kpis1   (get-in s [:last-result :kpis])
+                    params  {:initial-capital 10000.0 :base-ccy :EUR :strategy :sma-crossover
+                             :fast-win 4 :slow-win 12 :fill-timing :next-open}
+                    [_ r1]  (bt/run-backtest params cs1 (constantly 1.0))
+                    ;; Mutate bar t+1 (index 50) massively -> signals at bars 0..49 MUST be identical
+                    bars2   (assoc bars1 50
+                                   (second (m/->candle {:t-sec (:t-sec (nth bars1 50))
+                                                        :o 999.0 :h 1005.0 :l 990.0 :c 1000.0
+                                                        :v 999999.0 :currency :EUR :mic :XETR})))
+                    cs2     (second (m/->candle-series bars2 {}))
+                    [_ r2]  (bt/run-backtest params cs2 (constantly 1.0))
+                    sigs1   (take 50 (:signals r1))
+                    sigs2   (take 50 (:signals r2))]
+                (and (= sigs1 sigs2)
+                     (>= (:fill-count kpis1) (:trade-count kpis1))
+                     (>= (:trade-count kpis1) (:closed-trade-count kpis1))
+                     (<= (- (:trade-count kpis1) (:closed-trade-count kpis1)) 1))))}
+
+   {:name "wave1/o2-session-vwap-resets-on-day-boundary"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1797843600.0 :o 100.0 :h 100.0 :l 100.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797843900.0 :o 100.0 :h 100.0 :l 100.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797930000.0 :o 200.0 :h 200.0 :l 200.0 :c 200.0 :v  1000.0 :currency :EUR :mic :XETR}]}]
+    :expect (fn [s]
+              (let [bars     (m/series-candles (:candles s))
+                    enriched (into [] (bt/indicator-xf {:fast-win 2 :slow-win 3}) bars)]
+                (and (approx= 100.0 (:vwap (nth enriched 1)))
+                     (approx= 200.0 (:vwap (nth enriched 2))))))}
+
+   {:name "wave1/o2-intraday-sharpe-annualization-cadence"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles :candles (build-multi-day-5m-raw)}
+           {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+           {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [kpis (get-in s [:last-result :kpis])]
+                (and (approx= 25200.0 (:annualization-factor kpis) 1.0)
+                     (m/finite-num? (:sharpe kpis)))))}
+
+   {:name "wave1/o2-daily-sharpe-annualization-252"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles :candles (build-daily-raw 30)}
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (approx= 252.0 (get-in s [:last-result :kpis :annualization-factor])))}
+
+   {:name "wave1/o2-round-trip-trade-vs-fill-count"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.0 :c 100.0 :v 1000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1797986400.0 :o 100.0 :h 106.0 :l  99.0 :c 105.0 :v 1000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798072800.0 :o 106.0 :h 113.0 :l 105.0 :c 112.0 :v 1000.0 :currency :EUR :mic :XETR}
+                      {:t-sec 1798159200.0 :o 111.0 :h 112.0 :l 109.0 :c 110.0 :v 1000.0 :currency :EUR :mic :XETR}]}
+           {:type :exp/set-strategy :strategy {:name :expr :buy [:gt :c 102.0] :sell [:gt :c 111.0] :params {}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [kpis (get-in s [:last-result :kpis])]
+                (and (= 1 (:trade-count kpis))
+                     (= 1 (:closed-trade-count kpis))
+                     (= 2 (:fill-count kpis)))))}
+
+   {:name "wave1/o2-unadjusted-split-cliff-advisory-warning"
+    :context :experiment
+    :init experiment
+    :cmds [{:type :exp/set-candles
+            :candles [{:t-sec 1717718400.0 :o 1197.70 :h 1216.92 :l 1180.22 :c 1208.42 :v 50000000.0 :currency :USD :mic :IEX}
+                      {:t-sec 1717977600.0 :o  120.38 :h  123.10 :l  117.01 :c  121.93 :v 300000000.0 :currency :USD :mic :IEX}]}
+           {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+           {:type :exp/run}]
+    :expect (fn [s]
+              (let [bars     (m/series-candles (:candles s))
+                    warns    (get-in s [:last-result :warnings])
+                    sw       (first (filter #(= :suspected-unadjusted-split (:code %)) warns))
+                    normal-c (mk-candle-series-strict
+                              [{:t-sec 1717718400.0 :o 100.0 :h 101.0 :l 99.0 :c 100.0 :v 1000.0 :currency :USD :mic :IEX}
+                               {:t-sec 1717977600.0 :o  95.0 :h  96.0 :l 94.0 :c  95.5 :v 1000.0 :currency :USD :mic :IEX}])
+                    [_ norm-r] (bt/run-backtest {:initial-capital 10000.0 :base-ccy :USD :strategy :buy-and-hold}
+                                                normal-c (constantly 1.0))]
+                (and (some? sw)
+                     (= "2024-06-10" (get-in sw [:meta :date]))
+                     (approx= 1208.42 (get-in sw [:meta :prev-close]))
+                     (approx= 120.38 (get-in sw [:meta :open]))
+                     (approx= (/ 120.38 1208.42) (get-in sw [:meta :ratio]) 1e-4)
+                     ;; Advisory-only law: raw closes remain untouched
+                     (= [1208.42 121.93] (mapv :c bars))
+                     ;; Normal -5% move produces zero warnings
+                     (empty? (:warnings norm-r)))))}
+
+   ;; ==================== O3 — CLI Export Pipe & BYO Local Ingest ====================
+   {:name "wave1/o3-export-candles-rfc4180-csv"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/export-rows
+            :format :csv
+            :entity :candles
+            :rows   (sample/load-sample-candles "DE0007164600" :XETR "5m")}]
+    :expect (fn [s]
+              (let [lines (str/split-lines (:exported s))]
+                (and (= "t_sec,iso_utc,o,h,l,c,v,currency,mic" (first lines))
+                     (= 97 (count lines))
+                     (every? #(= 9 (count (ingest/split-csv-line %))) (rest lines))
+                     (every? #(str/includes? % ",EUR,XETR") (rest lines)))))}
+
+   {:name "wave1/o3-export-prices-jsonl-gbx-normalized"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/export-rows
+            :format :jsonl
+            :entity :prices
+            :rows   (let [fx-idx (venue/build-fx-index (:valid (sample/load-sample-fx-rates)))
+                          quotes (:valid (sample/load-sample-mifid-quotes))]
+                      (:rows (venue/compare-venues fx-idx :EUR quotes)))}]
+    :expect (fn [s]
+              (let [lines  (str/split-lines (:exported s))
+                    parsed (mapv ingest/parse-flat-json-object lines)
+                    xlon   (first (filter #(and (r/ok? %)
+                                                (= "XLON" (:mic (second %)))
+                                                (= "GBX" (:raw_currency (second %))))
+                                          parsed))]
+                (and (pos? (count lines))
+                     (every? r/ok? parsed)
+                     (some? xlon)
+                     (= "GBP" (:currency (second xlon)))
+                     (= "EUR" (:converted_currency (second xlon)))
+                     (number? (:converted_price (second xlon))))))}
+
+   {:name "wave1/o3-export-fx-csv-header"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/export-rows
+            :format :csv
+            :entity :fx
+            :rows   (:valid (sample/load-sample-fx-rates))}]
+    :expect (fn [s]
+              (let [lines (str/split-lines (:exported s))]
+                (and (= "base,quote,rate,as_of_date,source,via" (first lines))
+                     (>= (count lines) 7))))}
+
+   {:name "wave1/o3-export-csv-lossless-ingest-roundtrip"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/export-rows
+            :format :csv
+            :entity :candles
+            :rows   (sample/load-sample-candles "DE0007164600" :XETR "5m")}]
+    :expect (fn [s]
+              (let [orig-cs   (sample/load-sample-candles "DE0007164600" :XETR "5m")
+                    re-res    (ingest/parse-csv-candles (:exported s) {})
+                    params    {:initial-capital 10000.0 :base-ccy :EUR :strategy :sma-crossover
+                               :fast-win 4 :slow-win 12 :fee-bps 5.0 :slippage-bps 2.0}
+                    [_ bt1]   (bt/run-backtest params orig-cs (constantly 1.0))
+                    [_ bt2]   (when (r/ok? re-res)
+                                (bt/run-backtest params (second re-res) (constantly 1.0)))]
+                (and (r/ok? re-res)
+                     (m/candle-series? (second re-res))
+                     (= (count (m/series-candles orig-cs)) (count (m/series-candles (second re-res))))
+                     (approx= (get-in bt1 [:kpis :total-return-pct])
+                              (get-in bt2 [:kpis :total-return-pct]) 1e-6)
+                     (= (get-in bt1 [:kpis :trade-count]) (get-in bt2 [:kpis :trade-count])))))}
+
+   {:name "wave1/o3-byo-adjusted-jsonl-zero-split-warnings"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/parse-jsonl
+            :text (str/join "\n"
+                            (map (fn [i]
+                                   (let [d (m/epoch-sec->iso-date (+ 1717200000.0 (* 86400.0 (double i))))
+                                         p (+ 120.0 (* 0.5 (double i)))]
+                                     (format "{{\"date\":\"{}\",\"open\":{:.2f},\"high\":{:.2f},\"low\":{:.2f},\"close\":{:.2f},\"volume\":100000}}"
+                                             d p (+ p 1.0) (- p 1.0) (+ p 0.4))))
+                                 (range 20)))
+            :opts {:default-ccy :USD}}]
+    :expect (fn [s]
+              (let [cs    (:local-candles s)
+                    [t r] (bt/run-backtest {:initial-capital 10000.0 :base-ccy :USD :strategy :buy-and-hold}
+                                           cs (constantly 1.0))]
+                (and (m/candle-series? cs)
+                     (= 20 (count (m/series-candles cs)))
+                     (= :ok t)
+                     (empty? (:warnings r)))))}
+
+   {:name "wave1/o3-malformed-csv-accumulating-validation-rejects-all"
+    :context :ingest
+    :init ingest
+    :cmds [{:cmd {:type :ingest/parse-csv
+                  :text (str "date,open,high,low,close,volume\n"
+                             "2026-12-01,100.0,102.0,99.0,101.0,1000\n"
+                             "2026-12-02,100.0,95.0,94.0,95.0,1000\n"
+                             "2026-12-03,101.0,103.0,100.0,102.0,1000\n"
+                             "2026-12-04,102.0,104.0,101.0,103.0,-50\n")}
+            :expect-invalid? true
+            :expect-code :ingest/validation-failed}]
+    :expect (fn [s]
+              ;; Confirm accumulating validation reports BOTH line 3 and line 5 and zero series built
+              (let [res (ingest/parse-csv-candles
+                         (str "date,open,high,low,close,volume\n"
+                              "2026-12-01,100.0,102.0,99.0,101.0,1000\n"
+                              "2026-12-02,100.0,95.0,94.0,95.0,1000\n"
+                              "2026-12-03,101.0,103.0,100.0,102.0,1000\n"
+                              "2026-12-04,102.0,104.0,101.0,103.0,-50\n"))
+                    errs (get-in res [1 :errors])]
+                (and (nil? (:local-candles s))
+                     (r/err? res)
+                     (= [3 5] (mapv :line errs)))))}
+
+   ;; ==================== O4 — Arbitrary ISIN Lookup (EU Bonds & Derivatives) ====================
+   {:name "wave1/o4-german-bund-fixed-income-and-404-venue-derived"
+    :context :market
+    :init market
+    :cmds [{:type :market/load-sample-fx}
+           {:type :market/ingest-quote :quote {:symbol "DE0001102580" :isin "DE0001102580" :mic :SINT :price-amt 85.78 :currency :EUR :t-sec 1797959100.0}}
+           {:type :market/ingest-quote :quote {:symbol "DE0001102580" :isin "DE0001102580" :mic :TGAT :price-amt 85.60 :currency :EUR :t-sec 1797959100.0}}
+           {:type :market/ingest-quote :quote {:symbol "DE0001102580" :isin "DE0001102580" :mic :XDUS :price-amt 85.64 :currency :EUR :t-sec 1797959100.0}}
+           {:type :market/compare-venues :isin "DE0001102580"}]
+    :expect (fn [s]
+              (let [cmp      (:last-comparison s)
+                    venues   [:SINT :TGAT :XDUS]
+                    [_ r-fi] (api/decode-isin-resolve
+                              "DE0001102580"
+                              {"isin" "DE0001102580" "resolved" {"name" "BUND 0% 02/32" "ticker" nil "currency" "EUR"}}
+                              venues)
+                    [_ r-vd] (api/decode-isin-resolve
+                              "DE0001102580"
+                              {:status :not-found}
+                              venues)]
+                (and (= 3 (:venue-count cmp))
+                     (some? (:spread-bps cmp))
+                     (= :fixed-income (m/instrument-asset-class (:instrument r-fi)))
+                     (= :SINT (m/default-venue-mic (:instrument r-fi)))
+                     (= :venue-derived (m/instrument-asset-class (:instrument r-vd)))
+                     (= :SINT (m/default-venue-mic (:instrument r-vd)))
+                     (= :venue-derived-isin (:code (first (:warnings r-vd)))))))}
+
+   {:name "wave1/o4-invalid-isin-shape-and-check-digit-rejected"
+    :context :ingest
+    :init ingest
+    :cmds [{:cmd {:type :ingest/isin :raw {"isin" "NOT-AN-ISIN"}}
+            :expect-invalid? true
+            :expect-code :ingest/invalid-isin}
+           {:cmd {:type :ingest/isin :raw {"isin" "DE0001102589"}}
+            :expect-invalid? true
+            :expect-code :ingest/invalid-isin}]
+    :expect (fn [s]
+              (and (empty? (:instruments s))
+                   (r/err? (m/->isin "NOT-AN-ISIN"))
+                   (r/err? (m/->isin "DE0001102589"))
+                   (r/ok?  (m/->isin "DE0001102580"))))}
+
+   {:name "wave1/o4-arbitrary-isin-transport-dispatch"
+    :context :transport
+    :init transport
+    :cmds [{:type :tx/set-token :token "tok-o4"}
+           {:type :tx/dispatch :slot :mifid-quotes
+            :req-fn api/req-mifid-last-prices
+            :req-params {:isins [(second (m/->isin "DE0001102580"))]}
+            :decoder-fn api/decode-mifid-last-prices}
+           {:type :tx/dispatch :slot :resolve-isin
+            :req-fn api/req-isin-resolve
+            :req-params {:isin (second (m/->isin "DE0001102580"))}
+            :decoder-fn api/decode-isin-resolve}]
+    :expect (fn [s]
+              (and (= "DE0001102580" (get-in s [:requests :mifid-quotes :query "isins"]))
+                   (str/ends-with? (get-in s [:requests :resolve-isin :url]) "/isin/DE0001102580")))}])

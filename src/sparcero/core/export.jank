@@ -1,0 +1,140 @@
+(ns sparcero.core.export
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.schema :as schema]))
+
+;; Pure data-driven O3 export namespace (zero C++ FFI, zero JVM interop).
+;; Collapses the 4x2 entity-by-format matrix into declarative `export-schemas`
+;; (projecting :candles directly from `sparcero.core.schema/candle-fields`)
+;; paired with an open `(defmulti serialize ...)` formatter (:csv | :jsonl).
+
+;; ---------- Pure RFC-4180 CSV & Compact JSONL Helpers ----------
+
+(defn- val->str [v]
+  (cond
+    (nil? v)     ""
+    (keyword? v) (name v)
+    :else        (str v)))
+
+(defn- needs-csv-quote? [s]
+  (or (str/includes? s ",")
+      (str/includes? s "\"")
+      (str/includes? s "\n")
+      (str/includes? s "\r")))
+
+(defn- csv-escape [v]
+  (let [s (val->str v)]
+    (if (needs-csv-quote? s)
+      (str "\"" (str/replace s "\"" "\"\"") "\"")
+      s)))
+
+(defn- json-escape [s]
+  (-> s
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")
+      (str/replace "\n" "\\n")
+      (str/replace "\r" "\\r")
+      (str/replace "\t" "\\t")))
+
+(defn- val->json [v]
+  (cond
+    (nil? v)     "null"
+    (boolean? v) (if v "true" "false")
+    (number? v)  (if (m/finite-num? v) (str v) "null")
+    (keyword? v) (str "\"" (json-escape (name v)) "\"")
+    :else        (str "\"" (json-escape (str v)) "\"")))
+
+(defn- row->csv-line [columns row]
+  (str/join "," (map #(csv-escape (get row %)) columns)))
+
+(defn- row->json-line [columns row]
+  (let [pairs (map (fn [col]
+                     (str "\"" (name col) "\":" (val->json (get row col))))
+                   columns)]
+    (str "{" (str/join "," pairs) "}")))
+
+;; ---------- Declarative Entity Schemas ----------
+
+(def export-schemas
+  {:candles
+   {:columns (mapv :col schema/candle-fields)
+    :row-fn  (partial schema/project-encode schema/candle-fields)}
+
+   :prices
+   {:columns [:symbol :isin :mic :price :currency :raw_currency
+              :converted_price :converted_currency :t_sec :iso_utc]
+    :row-fn  (fn [q]
+               (let [p    (:price q)
+                     conv (:converted q)
+                     cp   (or (:price conv) conv)]
+                 {:symbol             (:symbol q)
+                  :isin               (:isin q)
+                  :mic                (:mic q)
+                  :price              (:amount p)
+                  :currency           (:currency p)
+                  :raw_currency       (or (:raw-currency p)
+                                          (get-in q [:provenance :raw-currency])
+                                          (:currency p))
+                  :converted_price    (:amount cp)
+                  :converted_currency (:currency cp)
+                  :t_sec              (:t-sec q)
+                  :iso_utc            (m/epoch-sec->iso-utc (:t-sec q))}))}
+
+   :trades
+   {:columns [:t_sec :iso_utc :side :qty :price :fx :pnl]
+    :row-fn  (fn [t]
+               (let [p (:price t)]
+                 {:t_sec   (:t-sec t)
+                  :iso_utc (m/epoch-sec->iso-utc (:t-sec t))
+                  :side    (or (:side t) :print)
+                  :qty     (or (:qty t) (:size t))
+                  :price   (if (map? p) (:amount p) p)
+                  :fx      (or (:fx t) 1.0)
+                  :pnl     (:pnl t)}))}
+
+   :fx
+   {:columns [:base :quote :rate :as_of_date :source :via]
+    :row-fn  (fn [fx]
+               {:base       (:base fx)
+                :quote      (:quote fx)
+                :rate       (:rate fx)
+                :as_of_date (:as-of-date fx)
+                :source     (:source fx)
+                :via        (:via fx)})}})
+
+;; ---------- Open Multimethod for Output Formats ----------
+
+(defmulti serialize
+  "Serializes normalized `rows` according to `columns` for `fmt` (:csv | :jsonl)."
+  (fn [fmt _columns _rows] fmt))
+
+(defmethod serialize :csv
+  [_ columns rows]
+  (let [header (str/join "," (map name columns))
+        lines  (map (partial row->csv-line columns) rows)]
+    (str (str/join "\n" (cons header lines)) "\n")))
+
+(defmethod serialize :jsonl
+  [_ columns rows]
+  (if (empty? rows)
+    ""
+    (str (str/join "\n" (map (partial row->json-line columns) rows)) "\n")))
+
+(defmethod serialize :default
+  [fmt _ _]
+  (r/err :unsupported-format :format (str "Unsupported export format: " fmt)))
+
+(defn export-rows
+  "Pure entry point: returns [:ok serialized-str] or [:err ...].
+   Automatically unwraps tagged :sparcero/candle-series when exporting :candles."
+  [fmt entity-key rows]
+  (if-let [{:keys [columns row-fn]} (get export-schemas entity-key)]
+    (let [raw-rows (if (and (= entity-key :candles) (m/candle-series? rows))
+                     (m/series-candles rows)
+                     rows)
+          out      (serialize fmt columns (map row-fn raw-rows))]
+      (if (r/err? out)
+        out
+        (r/ok out)))
+    (r/err :unsupported-entity :entity (str "Unsupported export entity: " entity-key))))

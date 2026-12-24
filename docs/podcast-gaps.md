@@ -6,12 +6,11 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 
 ---
 
-### Gap 1 — Next-bar open execution (same-bar close look-ahead)
+### Gap 1 — Next-bar open execution (same-bar close look-ahead) — **[CLOSED in Wave 1 (`O2`)]**
 - **Evidence:** *Better System Trader* Ep. 003 (Cesar Alvarez): off-by-one-bar bugs are the most dangerous backtest errors; Ep. 037 (Alvarez): entries computed on bar $t$'s close must fill at bar $t+1$'s open, never retroactively at bar $t$'s close.
-- **Current state:** [`step-bar`](../src/sparcero/core/backtest.jank) evaluates `(signal-fn params bar st)` using `bar`'s close `:c` and immediately computes `fill-px` from the same bar's `:c` (`(apply-bps c slippage-bps :buy)`).
-- **Proposed change:** Add `:fill-timing` (`:next-open` default, `:same-close` legacy opt-in) to `:execution`. Queue signal transitions in fold state and fill on the next bar's `:o`. Surface Fill Timing selector in Studio Backtest.
-- **Recurrence / Priority:** Recurring across intraday & daily systems — **P0 (Build 1)**.
-- **Scenario:** `pod/bst-ep037-next-bar-open-no-lookahead`
+- **Resolution:** [`fill-policies`](../src/sparcero/core/backtest.jank) now defaults `:fill-timing` to `:next-open` (`:same-close` retained as explicit legacy opt-in). Signals evaluated on bar $t$ execute at bar $t+1$'s `:o`, and signals firing on the final bar remain unfilled.
+- **Recurrence / Priority:** Recurring across intraday & daily systems — **P0 (Closed in Wave 1)**.
+- **Scenario:** `pod/bst-ep037-next-bar-open-no-lookahead` (now `:representable`, asserting `104.0` bar-1 open fill)
 
 ### Gap 2 — Per-trade MAE, MFE & ATR normalization
 - **Evidence:** *Line Your Own Pockets* E103 (`03:53–06:33`): Dave Mabe & Michael Nauss define MAE/MFE using a literal `$10` entry → `$9` trough → `$12` peak → `$11` exit example, and emphasize normalizing excursions by `ATR` (`15:10–16:33`: *"ATR is probably the most important indicator ... as soon as you get into equities, the dollar amount doesn't normalize things"*).

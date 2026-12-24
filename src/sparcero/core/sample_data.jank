@@ -232,7 +232,7 @@
              (api/decode-fx-latest raw-fx-latest sample-provenance)))
 
 (defn load-sample-candles [isin mic interval]
-  (r/reither (constantly {:valid [] :errors []})
+  (r/reither (fn [e] (throw (str "Sample candles failed to decode: " e)))
              identity
              (api/decode-mifid-candles (raw-mifid-candles-payload isin mic interval)
                                        sample-provenance)))

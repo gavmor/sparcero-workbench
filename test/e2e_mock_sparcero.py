@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """End-to-end integration test for sparcero-cli.com against a local mock Sparcero API.
 Verifies:
-  1. Offline sample mode (no SPARCERO_API_TOKEN): resolve, prices, backtest --spec, grid sweep
-  2. Live :net/http + yyjson mode (with SPARCERO_API_TOKEN + SPARCERO_MOCK_BASE_URL):
-     - Authorization: Bearer sent on MiFID/Mapper, NEVER on IEX/FX
-     - api_key query param sent on IEX/FX
-     - Accept-Encoding: gzip + miniz decompression
-     - ETag / If-None-Match 304 cache hit on second sync run
-     - GBX -> GBP normalization in live prices table
-     - JSONL streaming parse on IEX daily OHLCV
+  1. Single-sourced kit.scenarios catalog (70/70 passed, 18 remaining gaps 2..19)
+  2. Offline sample mode: resolve, prices, backtest --spec, grid sweep, export, BYO ingest
+  3. Wave 1 CLI features:
+     - O1: --range 30d / all (from=2025-09-01) and dominant-currency filtering on AZN XLON
+     - O2: unadjusted split-cliff warning printed on backtest
+     - O3: export candles/prices/fx (CSV & JSONL), lossless --csv round-trip, --jsonl BYO,
+           accumulating validation rejecting bad CSV with line 3 & line 5 (exit 2)
+     - O4: prices --isins DE0001102580 (German Bund) and check-digit rejection (DE0001102589, zero HTTP)
+  4. Live :net/http + yyjson mode: Bearer/api_key isolation, gzip, ETag 304 cache reuse
 """
 import gzip
 import http.server
@@ -27,6 +28,7 @@ WORK = sys.argv[2]
 
 AUTH_VIOLATIONS = []
 ETAG_HITS = 0
+REQUEST_PATHS = []
 
 
 class MockSparcero(http.server.BaseHTTPRequestHandler):
@@ -56,17 +58,27 @@ class MockSparcero(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         auth = self.headers.get("Authorization")
+        REQUEST_PATHS.append((parsed.path, qs))
 
         if parsed.path.startswith("/mifid/api/1.0/cgi/last-prices-pc/"):
             if auth != "Bearer test-token-123":
                 AUTH_VIOLATIONS.append(f"mifid missing bearer: {auth}")
-            self._send_json({
-                "DE0007164600": {"XETR": {"EUR": {"p": 185.10, "t": 1797960100.5, "pcp": 182.10}}},
-                "NL0010273215": {
-                    "XAMS": {"EUR": {"p": 840.20, "t": 1797960101.2, "pcp": 824.50}},
-                    "XLON": {"GBX": {"p": 72400.0, "t": 1797960100.8, "pcp": 71080.0}},
-                },
-            })
+            if qs.get("isins") == ["DE0001102580"]:
+                self._send_json({
+                    "DE0001102580": {
+                        "SINT": {"EUR": {"p": 85.78, "t": 1797960100.5, "pcp": 85.70}},
+                        "TGAT": {"EUR": {"p": 85.60, "t": 1797960101.2, "pcp": 85.55}},
+                        "XDUS": {"EUR": {"p": 85.64, "t": 1797960100.8, "pcp": 85.60}},
+                    }
+                })
+            else:
+                self._send_json({
+                    "DE0007164600": {"XETR": {"EUR": {"p": 185.10, "t": 1797960100.5, "pcp": 182.10}}},
+                    "NL0010273215": {
+                        "XAMS": {"EUR": {"p": 840.20, "t": 1797960101.2, "pcp": 824.50}},
+                        "XLON": {"GBX": {"p": 72400.0, "t": 1797960100.8, "pcp": 71080.0}},
+                    },
+                })
         elif parsed.path.startswith("/mifid/api/1.0/cgi/candles/"):
             if auth != "Bearer test-token-123":
                 AUTH_VIOLATIONS.append(f"mifid candles missing bearer: {auth}")
@@ -144,25 +156,25 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "46/46 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (46/46 passed)")
+        assert p.returncode == 0 and "70/70 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (70/70 passed)")
 
-        p = run_cli(["scenarios", "--filter", "transport"])
-        assert p.returncode == 0 and "7/7 passed" in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios --filter transport (7/7 passed)")
+        p = run_cli(["scenarios", "--filter", "wave1/"])
+        assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave1/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter pod/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--gaps"])
-        assert p.returncode == 0 and "Recorded capability gaps (19):" in p.stdout and "Gap #1" in p.stdout and ":gap/walk-forward-is-oos-analysis" in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios --gaps (19 sequentially numbered gaps)")
+        assert p.returncode == 0 and "Recorded capability gaps (18):" in p.stdout and "Gap #1 " not in p.stdout and "Gap #2" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --gaps (18 remaining gaps; Gap #1 closed)")
 
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])
-        assert p.returncode == 0 and "SAP SE" in p.stdout and "mode=sample" in p.stdout, p.stdout + p.stderr
-        print("ok   offline resolve DE0007164600")
+        assert p.returncode == 0 and "SAP SE" in p.stdout and "CLASS=equity" in p.stdout and "mode=sample" in p.stdout, p.stdout + p.stderr
+        print("ok   offline resolve DE0007164600 (tagged :equity)")
 
         p = run_cli(["prices", "--base", "EUR"])
         assert p.returncode == 0 and "GBX" in p.stdout and "mode=sample" in p.stdout, p.stdout + p.stderr
@@ -181,11 +193,67 @@ def main():
         assert p.returncode == 0 and "PASS" in p.stdout, p.stdout + p.stderr
         print("ok   offline backtest CLI flags desugaring")
 
-        # 2. Live mode against mock Sparcero server (gzip + auth isolation + ETag 304)
+        # 1b. Wave 1 O3: CLI export (CSV & JSONL) + lossless BYO --csv / --jsonl + accumulating rejection
+        sap_csv = os.path.join(tmp, "sap.csv")
+        p = run_cli(["export", "candles", "--isin", "DE0007164600", "--mic", "XETR", "--interval", "5m", "--range", "5d", "--format", "csv", "--out", sap_csv])
+        assert p.returncode == 0 and os.path.exists(sap_csv), p.stdout + p.stderr
+        with open(sap_csv) as fh:
+            csv_lines = [l.strip() for l in fh.readlines() if l.strip()]
+        assert csv_lines[0] == "t_sec,iso_utc,o,h,l,c,v,currency,mic" and len(csv_lines) == 97, csv_lines[:3]
+        print("ok   O3 export candles CSV (9-col RFC-4180 header + 96 rows)")
+
+        p_px = run_cli(["export", "prices", "--base", "EUR", "--format", "jsonl"])
+        assert p_px.returncode == 0, p_px.stdout + p_px.stderr
+        px_objs = [json.loads(l) for l in p_px.stdout.splitlines() if l.strip()]
+        xlon_gbx = [o for o in px_objs if o.get("mic") == "XLON" and o.get("raw_currency") == "GBX"]
+        assert xlon_gbx and xlon_gbx[0]["currency"] == "GBP" and xlon_gbx[0]["converted_currency"] == "EUR", xlon_gbx
+        print("ok   O3 export prices JSONL (GBX normalized to GBP + converted EUR)")
+
+        fx_csv = os.path.join(tmp, "fx.csv")
+        p_fx = run_cli(["export", "fx", "--base", "EUR", "--format", "csv", "--out", fx_csv])
+        assert p_fx.returncode == 0 and open(fx_csv).readline().strip() == "base,quote,rate,as_of_date,source,via"
+        print("ok   O3 export fx CSV --out")
+
+        p_rt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12", "--csv", sap_csv])
+        assert p_rt.returncode in (0, 1) and "PASS" in p_rt.stdout, p_rt.stdout + p_rt.stderr
+        print("ok   O3 lossless export -> backtest --csv round-trip")
+
+        # O2 split warning via BYO JSONL + clean adjusted JSONL
+        nvda_split = os.path.join(tmp, "nvda_split.jsonl")
+        with open(nvda_split, "w") as fh:
+            fh.write('{"date":"2024-06-07","open":1197.70,"high":1216.92,"low":1180.22,"close":1208.42,"volume":50000000}\n')
+            fh.write('{"date":"2024-06-10","open":120.38,"high":123.10,"low":117.01,"close":121.93,"volume":300000000}\n')
+        p_sp = run_cli(["backtest", "--strategy", "buy-and-hold", "--jsonl", nvda_split, "--ccy", "USD"])
+        assert p_sp.returncode == 0 and "WARNING" in p_sp.stdout and "suspected unadjusted split" in p_sp.stdout, p_sp.stdout + p_sp.stderr
+        print("ok   O2/O3 split-cliff WARNING printed on unadjusted BYO JSONL")
+
+        bad_csv = os.path.join(tmp, "bad.csv")
+        with open(bad_csv, "w") as fh:
+            fh.write("date,open,high,low,close,volume\n")
+            fh.write("2026-12-01,100.0,102.0,99.0,101.0,1000\n")
+            fh.write("2026-12-02,100.0,95.0,94.0,95.0,1000\n")
+            fh.write("2026-12-03,101.0,103.0,100.0,102.0,1000\n")
+            fh.write("2026-12-04,102.0,104.0,101.0,103.0,-50\n")
+        p_bad = run_cli(["backtest", "--strategy", "buy-and-hold", "--csv", bad_csv])
+        assert p_bad.returncode == 2 and "Line 3" in p_bad.stdout and "Line 5" in p_bad.stdout, p_bad.stdout + p_bad.stderr
+        print("ok   O3 malformed CSV rejected (exit 2) with accumulated Line 3 & Line 5 diagnostics")
+
+        # 2. Live mode against mock Sparcero server (gzip + auth isolation + ETag 304 + O4 Bund)
         cache_dir = os.path.join(tmp, "cache")
         p = run_cli(["resolve", "DE0007164600", "--cache-dir", cache_dir], env=mock_env)
         assert p.returncode == 0 and "SAP SE" in p.stdout and "mode=live" in p.stdout, p.stdout + p.stderr
         print("ok   live resolve (Bearer auth + gzip + yyjson)")
+
+        # O4: check-digit-invalid ISIN rejected with exit 2 and ZERO outbound HTTP requests
+        req_count_before = len(REQUEST_PATHS)
+        p_inv = run_cli(["prices", "--isins", "DE0001102589", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
+        assert p_inv.returncode == 2 and "invalid-isin" in p_inv.stdout and len(REQUEST_PATHS) == req_count_before, p_inv.stdout + p_inv.stderr
+        print("ok   O4 invalid check-digit ISIN rejected (exit 2, 0 outbound HTTP requests)")
+
+        # O4: live German Bund DE0001102580 across SINT, TGAT, XDUS
+        p_bund = run_cli(["prices", "--isins", "DE0001102580", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
+        assert p_bund.returncode == 0 and "SINT" in p_bund.stdout and "TGAT" in p_bund.stdout and "XDUS" in p_bund.stdout and "85.78 EUR" in p_bund.stdout, p_bund.stdout + p_bund.stderr
+        print("ok   O4 live German Bund DE0001102580 across SINT/TGAT/XDUS")
 
         p = run_cli(["prices", "--pairs", "XETR:DE0007164600,XAMS:NL0010273215,XLON:NL0010273215", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
         assert p.returncode == 0 and "185.10 EUR" in p.stdout and "724.00 GBP (GBX)" in p.stdout, p.stdout + p.stderr

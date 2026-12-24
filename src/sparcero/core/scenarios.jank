@@ -8,12 +8,15 @@
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
             [sparcero.core.experiment :as exp]
+            [sparcero.core.export :as export]
+            [sparcero.core.ingest :as ingest]
             [sparcero.core.model :as m]
             [sparcero.core.podcast-scenarios :as pod]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]
-            [sparcero.core.venue :as venue]))
+            [sparcero.core.venue :as venue]
+            [sparcero.core.wave1-scenarios :as wave1]))
 
 ;; ---------- Shared Environment ----------
 
@@ -206,7 +209,7 @@
 
 (defn- experiment-init [env]
   {:spec        (exp/cli-flags->hypothesis {:strategy "sma-crossover" :fast 5 :slow 15})
-   :candles     []
+   :candles     nil
    :fx-index    (:fx-index env)
    :fx-rate-fn  nil
    :prev-result nil
@@ -215,18 +218,23 @@
 (defn experiment-step [env state cmd]
   (case (:type cmd)
     :exp/load-sample-candles
-    (let [res (sample/load-sample-candles
-               (or (:isin cmd) "DE0007164600")
-               (or (:mic cmd) :XETR)
-               (or (:interval cmd) "5m"))]
-      [:valid (assoc state :candles (:valid res))])
+    (let [cs (sample/load-sample-candles
+              (or (:isin cmd) "DE0007164600")
+              (or (:mic cmd) :XETR)
+              (or (:interval cmd) "5m"))]
+      [:valid (assoc state :candles cs)])
 
     :exp/set-candles
-    (let [batch (api/decode-batch m/->candle (:candles cmd))]
-      (if (seq (:errors batch))
-        (let [e (first (:errors batch))]
-          [:invalid (assoc e :code (keyword "exp" (name (:code e))))])
-        [:valid (assoc state :candles (:valid batch))]))
+    (let [raw (:candles cmd)]
+      (if (m/candle-series? raw)
+        [:valid (assoc state :candles raw)]
+        (let [res (r/rbind (r/validate-all (map m/->candle) raw)
+                           #(m/->candle-series % {:warnings []}))]
+          (if (r/err? res)
+            (let [e  (second res)
+                  e0 (or (first (:errors e)) e)]
+              [:invalid (assoc e0 :code (keyword "exp" (name (:code e0))))])
+            [:valid (assoc state :candles (second res))]))))
 
     :exp/from-cli-flags
     [:valid (assoc state :spec (exp/cli-flags->hypothesis (:flags cmd)))]
@@ -261,15 +269,18 @@
 
     [:invalid {:code :exp/unknown-command :cmd (:type cmd)}]))
 
-;; ---------- Context 4: :ingest (All 4 Wire Decoders, Partitioning, Decimation) ----------
+;; ---------- Context 4: :ingest (All 4 Wire Decoders, Export/Ingest, Decimation) ----------
 
 (defn- ingest-init [_env]
-  {:instruments {}
-   :mifid-batch nil
-   :iex-quotes  nil
-   :iex-candles nil
-   :trades      nil
-   :decimated   nil})
+  {:instruments   {}
+   :mifid-batch   nil
+   :mifid-candles nil
+   :iex-quotes    nil
+   :iex-candles   nil
+   :local-candles nil
+   :exported      nil
+   :trades        nil
+   :decimated     nil})
 
 (defn ingest-step [env state cmd]
   (case (:type cmd)
@@ -277,13 +288,22 @@
     (r->step "ingest"
              (api/decode-isin-resolve (:raw cmd) (:provenance env))
              (fn [inst]
-               (assoc-in state [:instruments (:isin inst)] inst)))
+               (assoc-in state [:instruments (m/instrument-isin inst)] inst)))
 
     :ingest/mifid-prices
     (r->step "ingest"
              (api/decode-mifid-last-prices (:raw cmd) (:provenance env))
              (fn [batch]
                (assoc state :mifid-batch batch)))
+
+    :ingest/mifid-candles
+    (r->step "ingest"
+             (api/decode-mifid-candles
+              (:raw cmd)
+              (:provenance env)
+              {:currency-mode (or (:currency-mode cmd) [:auto-dominant])})
+             (fn [cs]
+               (assoc state :mifid-candles cs)))
 
     :ingest/mifid-trades
     (r->step "ingest"
@@ -300,21 +320,39 @@
     :ingest/iex-jsonl
     (r->step "ingest"
              (api/decode-iex-jsonl (:rows cmd) (:provenance env))
-             (fn [batch]
-               (if (and (:strict? cmd) (seq (:errors batch)))
-                 ;; allow strict mode testing via separate check below
-                 (assoc state :iex-candles batch)
-                 (assoc state :iex-candles batch))))
+             (fn [cs]
+               (assoc state :iex-candles cs)))
 
     :ingest/iex-jsonl-strict
     (let [res (api/decode-iex-jsonl (:rows cmd) (:provenance env))]
       (if (r/err? res)
-        (r->step "ingest" res identity)
-        (let [batch (second res)]
-          (if (seq (:errors batch))
-            (let [e (first (:errors batch))]
+        (let [e  (second res)
+              e0 (or (first (:errors e)) e)]
+          [:invalid (assoc e0 :code (keyword "ingest" (name (:code e0))))])
+        (let [cs   (second res)
+              errs (:errors (m/series-meta cs))]
+          (if (seq errs)
+            (let [e (first errs)]
               [:invalid (assoc e :code (keyword "ingest" (name (:code e))))])
-            [:valid (assoc state :iex-candles batch)]))))
+            [:valid (assoc state :iex-candles cs)]))))
+
+    :ingest/export-rows
+    (r->step "ingest"
+             (export/export-rows (:format cmd) (:entity cmd) (:rows cmd))
+             (fn [s]
+               (assoc state :exported s)))
+
+    :ingest/parse-csv
+    (r->step "ingest"
+             (ingest/parse-csv-candles (:text cmd) (or (:opts cmd) {}))
+             (fn [cs]
+               (assoc state :local-candles cs)))
+
+    :ingest/parse-jsonl
+    (r->step "ingest"
+             (ingest/parse-jsonl-candles (:text cmd) (or (:opts cmd) {}))
+             (fn [cs]
+               (assoc state :local-candles cs)))
 
     :ingest/decimate
     [:valid (assoc state :decimated (venue/decimate-points (:points cmd) (:max-points cmd)))]
@@ -433,7 +471,8 @@
             :parsed-body (sample/raw-mifid-candles-payload "NL0010273215" :XAMS "5m")}]
     :expect (fn [s]
               (let [cancels (filter #(= :net/cancel-and-release (first %)) (:effects s))
-                    bars    (get-in s [:tx :slots :chart/candles :data :valid])]
+                    cs      (get-in s [:tx :slots :chart/candles :data])
+                    bars    (when (m/candle-series? cs) (m/series-candles cs))]
                 (and (= [[:net/cancel-and-release 10]] (vec cancels))
                      (= :XAMS (:mic (first bars)))
                      (= 96 (count bars)))))}
@@ -728,7 +767,7 @@
     :init experiment-init
     :cmds [{:cmd {:type :exp/run}
             :expect-invalid? true
-            :expect-code :exp/empty-series}
+            :expect-code :exp/invalid-candle-series}
            {:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
            {:type :exp/set-execution :patch {:initial-capital 0.0}}
            {:cmd {:type :exp/run}
@@ -813,8 +852,9 @@
            {:type :ingest/mifid-trades
             :raw (sample/raw-mifid-trades-payload "DE0007164600" :XETR)}]
     :expect (fn [s]
-              (let [sap (get-in s [:instruments "DE0007164600"])]
+              (let [sap (m/instrument-data (get-in s [:instruments "DE0007164600"]))]
                 (and (= "SAP SE" (:name sap))
+                     (= :equity (:asset-class sap))
                      (= 5 (count (:listings sap)))
                      (= 1 (count (get-in s [:mifid-batch :valid])))
                      (= 1 (count (get-in s [:mifid-batch :errors])))
@@ -834,12 +874,15 @@
                    {"date" "2026-12-16" "open" 328.1 "high" 331.0 "low" 327.0 "close" 330.4 "volume" 39500000 "last_timestamp" 1797454800000000000}]}
            {:type :ingest/decimate :points (vec (range 500)) :max-points 50}]
     :expect (fn [s]
-              (and (= 4 (count (get-in s [:iex-quotes :valid])))
-                   (= 2 (count (get-in s [:iex-candles :valid])))
-                   (= :USD (:currency (first (get-in s [:iex-candles :valid]))))
-                   (= 50 (count (:decimated s)))
-                   (= 0 (first (:decimated s)))
-                   (= 499 (last (:decimated s)))))}
+              (let [cs   (:iex-candles s)
+                    bars (m/series-candles cs)]
+                (and (= 4 (count (get-in s [:iex-quotes :valid])))
+                     (m/candle-series? cs)
+                     (= 2 (count bars))
+                     (= :USD (:currency (first bars)))
+                     (= 50 (count (:decimated s)))
+                     (= 0 (first (:decimated s)))
+                     (= 499 (last (:decimated s))))))}
 
    {:name "ingest/unknown-command-reaches-expect"
     :context :ingest
@@ -855,8 +898,14 @@
                       :transport  transport-init
                       :market     market-init}))
 
+(def wave1-catalog
+  (wave1/build-catalog {:experiment experiment-init
+                        :ingest     ingest-init
+                        :transport  transport-init
+                        :market     market-init}))
+
 (def catalog
-  (into core-catalog pod-catalog))
+  (vec (concat core-catalog pod-catalog wave1-catalog)))
 
 ;; ---------- Runners ----------
 

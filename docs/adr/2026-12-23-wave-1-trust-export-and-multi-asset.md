@@ -1,6 +1,6 @@
 # ADR 2026-12-23: Wave 1 — MiFID II Trust, Backtest Hygiene, CLI Data Pipe & Arbitrary ISIN Lookup
 
-- **Status:** Proposed (Unanimously aligned via Solution Prioritization 2×2)
+- **Status:** Implemented (Wave 1 `O1`–`O4` verified across host `jank`, compiled APEs, E2E mock CLI, and Xvfb Studio smokes)
 - **Date:** 2026-12-23
 - **Evidence Chain:**
   - [Podcast Acceptance & Gaps](https://github.com/gavmor/sparcero-workbench/blob/main/docs/podcast-acceptance.md) · [`podcast-gaps.md`](../podcast-gaps.md)

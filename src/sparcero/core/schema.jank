@@ -1,0 +1,79 @@
+(ns sparcero.core.schema
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]))
+
+;; Single bidirectional codec schema driving BOTH sparcero.core.export
+;; (:col, :encode) and sparcero.core.ingest (:aliases, :decode).
+;; Keeps wire column names, types, and aliases structurally synchronized so
+;; export <-> ingest round-trip drift is impossible.
+
+(defn- parse-kw [v]
+  (cond
+    (keyword? v) (keyword (str/upper-case (name v)))
+    (string? v)  (let [s (str/trim v)]
+                   (when (seq s) (keyword (str/upper-case s))))
+    :else nil))
+
+(def candle-fields
+  [{:key     :t-sec
+    :col     :t_sec
+    :aliases [:t_sec :t-sec :timestamp :date :iso_utc]
+    :encode  :t-sec
+    :decode  (fn [v _]
+               (or (m/parse-double-str v)
+                   (when (some? v) (m/iso->epoch-sec (str v)))))}
+
+   {:key     nil ;; derived wire column; used as fallback alias for :t-sec on ingest
+    :col     :iso_utc
+    :aliases []
+    :encode  (fn [c] (m/epoch-sec->iso-utc (:t-sec c)))
+    :decode  nil}
+
+   {:key :o :col :o :aliases [:o :open]   :encode :o :decode (fn [v _] (m/parse-double-str v))}
+   {:key :h :col :h :aliases [:h :high]   :encode :h :decode (fn [v _] (m/parse-double-str v))}
+   {:key :l :col :l :aliases [:l :low]    :encode :l :decode (fn [v _] (m/parse-double-str v))}
+   {:key :c :col :c :aliases [:c :close]  :encode :c :decode (fn [v _] (m/parse-double-str v))}
+   {:key :v :col :v :aliases [:v :volume] :encode :v :decode (fn [v _] (m/parse-double-str v))}
+
+   {:key     :currency
+    :col     :currency
+    :aliases [:currency :ccy]
+    :encode  :currency
+    :decode  (fn [v {:keys [default-ccy] :or {default-ccy :USD}}]
+               (or (parse-kw v) default-ccy))}
+
+   {:key     :mic
+    :col     :mic
+    :aliases [:mic]
+    :encode  :mic
+    :decode  (fn [v {:keys [default-mic] :or {default-mic :LOCAL}}]
+               (or (parse-kw v) default-mic))}])
+
+(defn pick-first
+  "Returns the first non-nil, non-blank value from `raw` matching `aliases`
+   (supports both keyword and string keys seamlessly)."
+  [raw aliases]
+  (some (fn [k]
+          (let [v1 (get raw k)
+                v  (if (some? v1) v1 (get raw (name k)))]
+            (when (and (some? v) (not= "" v))
+              v)))
+        aliases))
+
+(defn project-encode
+  "Projects a domain record into a wire row map using `fields`."
+  [fields domain-rec]
+  (reduce (fn [row {:keys [col encode]}]
+            (assoc row col (encode domain-rec)))
+          {}
+          fields))
+
+(defn project-decode
+  "Projects a raw wire map into smart-constructor input using `fields`."
+  [fields raw opts]
+  (reduce (fn [acc {:keys [key aliases decode]}]
+            (if (and key decode)
+              (assoc acc key (decode (pick-first raw aliases) opts))
+              acc))
+          {}
+          fields))

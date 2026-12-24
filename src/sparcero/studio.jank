@@ -4,7 +4,6 @@
             [kit.diag :as diag]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
-            [sparcero.core.experiment :as exp]
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
@@ -81,20 +80,28 @@
                           ui.node_title_color_pop   node-title-color-pop}))
 
 ;; Sparcero Market Data Workbench — ImGui + ImPlot + toggleable imnodes Studio.
-;; Strictly follows cljn-cosmo v0.4.1 / ADR-011 / Dear ImGui 1.91.5 rules:
+;; Wave 1 architectural invariants:
 ;; - Non-blocking per-frame net polling via transport/tick! (never blocks 60fps).
-;; - Conditional EndTabBar / EndTabItem only when Begin* returns true.
-;; - Memoized backtesting above draw-frame! (recomputes only on param/data change).
-;; - Subdued informational status pills; accent/warning reserved for FETCHING/ERROR.
-;; - Optional :ui/nodes pipeline view tucked behind an explicit toggle.
+;; - Reactive `add-watch` observer uploads ImPlot buffers ONLY when data/params change.
+;; - Shared `api/range-presets` drives the multi-day MiFID II range picker (1d..all).
+;; - Unified instrument selector supports watchlist presets and arbitrary ISO-6166 ISINs
+;;   (validated through `m/->isin` before any HTTP dispatch) with auto-venue selection.
+;; - Single monoidal amber warning banner renders :dropped-series, :suspected-unadjusted-split,
+;;   and :venue-derived-isin uniformly across tabs.
 
 (def cache-dir "data/cache")
 
-(def instrument-options
-  "DE0007164600 (SAP),NL0010273215 (ASML),FR0000120271 (TTE),GB0009895292 (AZN),US0378331005 (AAPL)")
+(def preset-instruments
+  ["DE0007164600 (SAP)"
+   "NL0010273215 (ASML)"
+   "FR0000120271 (TTE)"
+   "GB0009895292 (AZN)"
+   "US0378331005 (AAPL)"])
 
+(def instrument-options (str/join "," preset-instruments))
 (def ccy-options "EUR,USD,GBP,CHF,SEK")
 (def interval-options "1m,5m,15m,30m,1h,1d")
+(def range-options (str/join "," api/range-preset-order))
 (def strategy-options "sma-crossover,ema-crossover,vwap-reversion,buy-and-hold,expr")
 
 (def initial-studio-state
@@ -104,11 +111,15 @@
    :sync-tab         nil       ;; one-shot programmatic tab sync (e.g. SPARCERO_TAB)
    :token            ""
    :show-token-box?  false
-   :search-query     ""
+   ;; Unified instrument selector (preset or arbitrary ISIN)
    :selected-inst    "DE0007164600 (SAP)"
+   :inst-input       "DE0007164600 (SAP)"
+   :inst-input-err   nil
    :selected-mic     "XETR"
+   :auto-mic-for     nil       ;; ISIN waiting for auto-venue selection from live quotes
    :base-ccy         "EUR"
    :interval         "5m"
+   :range            "1d"
    ;; Chart overlays
    :show-candles?    true
    :show-sma?        true
@@ -125,7 +136,7 @@
    :initial-capital  10000.0
    :fx-hedged?       false
    :show-pipeline?   false
-   ;; Memoized backtest cache + plot upload tracking
+   ;; Memoized backtest cache
    :bt-cache-key     nil
    :bt-result        nil
    :trades-for-key   nil
@@ -137,23 +148,151 @@
 (def app-state (atom initial-studio-state))
 
 (defn- selected-isin [st]
-  (let [s (:selected-inst st)]
+  (let [s (str/trim (or (:selected-inst st) ""))]
     (or (first (str/split s #" ")) "DE0007164600")))
 
 (defn- apply-theme! [dark?]
   (if dark?
-    ;; Ibad Night dark cockpit palette
     (set-palette! true
                   0.09 0.10 0.12
                   0.13 0.15 0.18
                   0.85 0.58 0.20
                   0.92 0.91 0.88)
-    ;; Parchment light cockpit palette (default)
     (set-palette! false
                   0.95 0.94 0.91
                   0.98 0.97 0.95
                   0.16 0.42 0.68
                   0.14 0.15 0.18)))
+
+;; ---------- Pure data extractors from state ----------
+
+(defn- current-fx-index [st]
+  (venue/build-fx-index (or (get-in st [:tx :slots :fx :data :valid]) [])))
+
+(defn- current-candle-series [st]
+  (let [d (get-in st [:tx :slots :candles :data])]
+    (when (m/candle-series? d) d)))
+
+(defn- current-candles [st]
+  (if-let [cs (current-candle-series st)]
+    (m/series-candles cs)
+    []))
+
+(defn- current-trades [st]
+  (or (get-in st [:tx :slots :trades :data :valid]) []))
+
+(defn- resolve-current-instrument
+  "Resolves current tagged :sparcero/instrument plus any :venue-derived-isin warning."
+  [st]
+  (let [cur-isin   (selected-isin st)
+        insts      (sample/load-sample-instruments)
+        sample-hit (first (filter #(= cur-isin (m/instrument-isin %)) insts))
+        slot-inst  (get-in st [:tx :slots :resolve-isin :data])
+        slot-err   (get-in st [:tx :slots :resolve-isin :error])
+        mq         (filter #(= cur-isin (:isin %))
+                           (or (get-in st [:tx :slots :mifid-quotes :data :valid]) []))
+        mq-venues  (vec (distinct (map :mic mq)))]
+    (cond
+      (and (m/instrument? slot-inst) (= cur-isin (m/instrument-isin slot-inst)))
+      {:instrument slot-inst :warnings []}
+
+      (and slot-err (seq mq-venues))
+      (r/reither (constantly {:instrument (or sample-hit (first insts)) :warnings []})
+                 identity
+                 (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
+
+      sample-hit
+      {:instrument sample-hit :warnings []}
+
+      (seq mq-venues)
+      (r/reither (constantly {:instrument (first insts) :warnings []})
+                 identity
+                 (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
+
+      :else
+      {:instrument (first insts) :warnings []})))
+
+(defn- collect-active-warnings [st]
+  (let [cs       (current-candle-series st)
+        cs-warns (if cs (m/series-warnings cs) [])
+        bt-warns (or (get-in st [:bt-result :warnings]) [])
+        {:keys [warnings]} (resolve-current-instrument st)]
+    (vec (distinct (r/merge-warnings cs-warns warnings bt-warns)))))
+
+;; ---------- Reactive Plot Upload Observer (add-watch; zero 60Hz re-uploads) ----------
+
+(defn- chart-plot-slice [st]
+  [(current-candle-series st)
+   (current-trades st)
+   (long (:fast-win st))
+   (long (:slow-win st))])
+
+(defn- bt-plot-slice [st]
+  [(get-in st [:bt-result :equity-curve])
+   (get-in st [:bt-result :drawdown-curve])])
+
+(defn- upload-chart-buffers! [st]
+  (let [candles    (current-candles st)
+        trades     (current-trades st)
+        enriched   (when (seq candles)
+                     (into [] (bt/indicator-xf {:fast-win (long (:fast-win st))
+                                                :slow-win (long (:slow-win st))})
+                           candles))
+        dec-trades (venue/decimate-points trades 250)]
+    (ohlc-clear! "price")
+    (named-series-clear! "close")
+    (named-series-clear! "sma-fast")
+    (named-series-clear! "sma-slow")
+    (named-series-clear! "vwap")
+    (named-series-clear! "vol")
+    (named-series-clear! "tape")
+    (doseq [b enriched]
+      (let [t (:t-sec b)]
+        (ohlc-push! "price" t (:o b) (:h b) (:l b) (:c b))
+        (named-series-push! "close" t (:c b))
+        (named-series-push! "vol" t (:v b))
+        (when-let [sf (:sma-fast b)] (named-series-push! "sma-fast" t sf))
+        (when-let [ss (:sma-slow b)] (named-series-push! "sma-slow" t ss))
+        (when-let [vw (:vwap b)]     (named-series-push! "vwap" t vw))))
+    (doseq [tr dec-trades]
+      (named-series-push! "tape" (:t-sec tr) (get-in tr [:price :amount])))))
+
+(defn- upload-bt-buffers! [st]
+  (let [bt-res (:bt-result st)]
+    (named-series-clear! "equity")
+    (named-series-clear! "dd")
+    (when bt-res
+      (doseq [{:keys [t-sec v]} (:equity-curve bt-res)]
+        (named-series-push! "equity" t-sec v))
+      (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
+        (named-series-push! "dd" t-sec v)))))
+
+(defn- install-plot-watch! []
+  (add-watch app-state :studio/plot-sync
+             (fn [_ _ old-st new-st]
+               (when (not= (chart-plot-slice old-st) (chart-plot-slice new-st))
+                 (upload-chart-buffers! new-st))
+               (when (not= (bt-plot-slice old-st) (bt-plot-slice new-st))
+                 (upload-bt-buffers! new-st)))))
+
+;; ---------- Transport Dispatch ----------
+
+(defn- dispatch-candles-only! []
+  (let [st     @app-state
+        token  (:token st)
+        isin   (selected-isin st)
+        mic    (keyword (:selected-mic st))
+        intv   (:interval st)
+        rng    (:range st)
+        tx-atm (atom (:tx st))]
+    (tx/dispatch! tx-atm
+                  {:slot       :candles
+                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :range rng :token token})
+                   :decoder-fn api/decode-mifid-candles
+                   :sample-fn  #(sample/load-sample-candles isin mic intv)
+                   :token      token
+                   :cache-dir  cache-dir})
+    (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
 
 (defn- dispatch-all-data! []
   (let [st     @app-state
@@ -161,6 +300,7 @@
         isin   (selected-isin st)
         mic    (keyword (:selected-mic st))
         intv   (:interval st)
+        rng    (:range st)
         tx-atm (atom (:tx st))]
     (tx/dispatch! tx-atm
                   {:slot       :fx
@@ -177,6 +317,16 @@
                    :token      token
                    :cache-dir  cache-dir})
     (tx/dispatch! tx-atm
+                  {:slot       :resolve-isin
+                   :req        (api/req-isin-resolve {:isin isin :token token})
+                   :decoder-fn api/decode-isin-resolve
+                   :sample-fn  (fn []
+                                 (let [insts (sample/load-sample-instruments)]
+                                   (or (first (filter #(= isin (m/instrument-isin %)) insts))
+                                       (first insts))))
+                   :token      token
+                   :cache-dir  cache-dir})
+    (tx/dispatch! tx-atm
                   {:slot       :iex-quotes
                    :req        (api/req-iex-midquote {:tickers ["AAPL" "MSFT" "NVDA" "META"] :token token})
                    :decoder-fn api/decode-iex-midquotes
@@ -185,7 +335,7 @@
                    :cache-dir  cache-dir})
     (tx/dispatch! tx-atm
                   {:slot       :candles
-                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :token token})
+                   :req        (api/req-mifid-candles {:isin isin :mic mic :interval intv :range rng :token token})
                    :decoder-fn api/decode-mifid-candles
                    :sample-fn  #(sample/load-sample-candles isin mic intv)
                    :token      token
@@ -201,10 +351,24 @@
                      :cache-dir  cache-dir}))
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
 
+(defn- maybe-auto-select-venue! []
+  (let [st      @app-state
+        pending (:auto-mic-for st)]
+    (when (and pending (= pending (selected-isin st)))
+      (let [{:keys [instrument]} (resolve-current-instrument st)
+            def-mic (when (and (m/instrument? instrument)
+                               (= pending (m/instrument-isin instrument)))
+                      (m/default-venue-mic instrument))]
+        (when def-mic
+          (let [mic-str (name def-mic)]
+            (swap! app-state assoc :selected-mic mic-str :auto-mic-for nil)
+            (when (not= mic-str (:selected-mic st))
+              (dispatch-candles-only!))))))))
+
 (defn- maybe-dispatch-live-trades! []
   (let [st      @app-state
         token   (:token st)
-        candles (or (get-in st [:tx :slots :candles :data :valid]) [])]
+        candles (current-candles st)]
     (when (and (= :charts (:active-tab st))
                (:show-trades? st)
                (not (str/blank? token))
@@ -231,6 +395,7 @@
     (when (seq (:in-flight @tx-atm))
       (tx/tick! tx-atm cache-dir)
       (swap! app-state assoc :tx @tx-atm)))
+  (maybe-auto-select-venue!)
   (maybe-dispatch-live-trades!))
 
 (defn- default-mic-for [isin]
@@ -254,16 +419,18 @@
                      :explorer)
           inst-str (or (when (and env-inst (seq env-inst))
                          (first (filter #(str/includes? (str/upper-case %) (str/upper-case env-inst))
-                                        (str/split instrument-options #","))))
+                                        preset-instruments)))
                        (:selected-inst @app-state))
           mic-str  (default-mic-for (first (str/split inst-str #" ")))
           pipe?    (or (= "1" env-pipe) (= "true" env-pipe))
           files    (cache/list-edn-files "results")]
       (apply-theme! dark?)
+      (install-plot-watch!)
       (diag/watch-state! app-state
                          (fn [s]
                            {:tab    (:active-tab s)
                             :inst   (:selected-inst s)
+                            :range  (:range s)
                             :errors (mapv (juxt :slot :status :message)
                                           (sm/project-error-entries (:tx s)))}))
       (diag/milestone! "studio-init"
@@ -276,33 +443,24 @@
              :active-tab tab-kw
              :sync-tab tab-kw
              :selected-inst inst-str
+             :inst-input inst-str
              :selected-mic mic-str
              :show-pipeline? pipe?
              :token env-tok
              :saved-files files)
       (dispatch-all-data!))))
 
-;; ---------- Pure data extractors from state ----------
-
-(defn- current-fx-index [st]
-  (venue/build-fx-index (or (get-in st [:tx :slots :fx :data :valid]) [])))
-
-(defn- current-candles [st]
-  (or (get-in st [:tx :slots :candles :data :valid]) []))
-
-(defn- current-trades [st]
-  (or (get-in st [:tx :slots :trades :data :valid]) []))
-
-;; ---------- Memoized backtest (runs ONLY when params or candle data change) ----------
+;; ---------- Memoized backtest (runs ONLY when params or candle series change) ----------
 
 (defn- ensure-backtest! []
-  (let [st      @app-state
-        candles (current-candles st)
+  (let [st     @app-state
+        cs     (current-candle-series st)
+        candles (if cs (m/series-candles cs) [])
         key-vec [(:strategy st) (long (:fast-win st)) (long (:slow-win st))
                  (:z-band st) (:fee-bps st) (:slippage-bps st)
                  (:initial-capital st) (:base-ccy st) (:fx-hedged? st)
                  (count candles) (:t-sec (first candles)) (:c (last candles))]]
-    (when (and (seq candles) (not= key-vec (:bt-cache-key st)))
+    (when (and cs (not= key-vec (:bt-cache-key st)))
       (let [fx-idx (current-fx-index st)
             strat  (keyword (:strategy st))
             params (cond-> {:initial-capital (:initial-capital st)
@@ -317,10 +475,61 @@
                      (= strat :expr)
                      (assoc :buy  [:lt :c [:mul :vwap 0.995]]
                             :sell [:gt :c [:mul :vwap 1.005]]))
-            res    (bt/run-backtest params candles (venue/fx-rate-fn-from-index fx-idx))]
+            res    (bt/run-backtest params cs (venue/fx-rate-fn-from-index fx-idx))]
         (swap! app-state assoc
                :bt-cache-key key-vec
                :bt-result    (r/reither (constantly nil) identity res))))))
+
+;; ---------- Shared Monoidal Amber Warning Banner ----------
+
+(defn- render-warnings-banner! [warnings]
+  (when (seq warnings)
+    (doseq [{:keys [code msg]} warnings]
+      (badge 0.85 0.56 0.10 (str "WARN: " (name (or code :warning))))
+      (same-line)
+      (text-wrapped 0.72 0.44 0.08 msg))))
+
+;; ---------- Unified Instrument / ISIN Selector (O4, pure jank, zero FFI) ----------
+
+(defn- submit-instrument-selection! [raw-input]
+  (let [trimmed (str/trim (or raw-input ""))
+        preset  (first (filter #(= (str/upper-case %) (str/upper-case trimmed)) preset-instruments))
+        cand    (or (first (str/split trimmed #" ")) trimmed)
+        isin-r  (m/->isin cand)]
+    (if (r/err? isin-r)
+      (swap! app-state assoc :inst-input-err (get-in isin-r [1 :msg]))
+      (let [code     (m/isin-str (second isin-r))
+            matched  (or preset
+                         (first (filter #(str/starts-with? % code) preset-instruments))
+                         code)
+            known?   (some? (first (filter #(str/starts-with? % code) preset-instruments)))
+            def-mic  (if known? (default-mic-for code) (:selected-mic @app-state))]
+        (swap! app-state assoc
+               :selected-inst  matched
+               :inst-input     matched
+               :inst-input-err nil
+               :selected-mic   def-mic
+               :auto-mic-for   (when-not known? code))
+        (dispatch-all-data!)))))
+
+(defn- render-instrument-selector! [st]
+  (set-next-item-width 210.0)
+  (let [inp' (input-text "##inst-isin" (:inst-input st))]
+    (when (not= inp' (:inst-input st))
+      (swap! app-state assoc :inst-input inp' :inst-input-err nil)))
+  (same-line)
+  (when (button "Go")
+    (submit-instrument-selection! (:inst-input @app-state)))
+  (same-line)
+  (set-next-item-width 155.0)
+  (let [preset-cur (if (some #(= % (:selected-inst st)) preset-instruments)
+                     (:selected-inst st)
+                     (first preset-instruments))
+        pick'      (combo-search "Presets" preset-cur instrument-options)]
+    (when (not= pick' preset-cur)
+      (submit-instrument-selection! pick')))
+  (when-let [err (:inst-input-err st)]
+    (text-colored 0.80 0.25 0.18 (str "ISIN error: " err))))
 
 ;; ---------- Top Status Bar & Expandable Error Modal ----------
 
@@ -388,7 +597,6 @@
     (same-line)
     (dummy 8.0 1.0)
     (same-line)
-    ;; Quiet subdued status pill unless urgent; NET ERROR is clickable with hover tooltip + modal
     (cond
       (= :error (:kind badge-info))
       (do
@@ -444,52 +652,36 @@
   (if (or (nil? s) (= s "—")) "-" s))
 
 (defn- render-explorer-tab! [st]
-  (let [insts     (sample/load-sample-instruments)
-        q-str     (str/upper-case (str/trim (:search-query st)))
-        cur-isin  (selected-isin st)
-        cur-inst  (or (first (filter #(= cur-isin (:isin %)) insts)) (first insts))
+  (let [cur-isin  (selected-isin st)
+        {:keys [instrument warnings]} (resolve-current-instrument st)
+        inst-d    (m/instrument-data instrument)
         fx-rates  (or (get-in st [:tx :slots :fx :data :valid]) [])
         fx-idx    (venue/build-fx-index fx-rates)
         base-ccy  (keyword (:base-ccy st))
         mq-slot   (get-in st [:tx :slots :mifid-quotes])
         iq-slot   (get-in st [:tx :slots :iex-quotes])
         all-mq    (or (get-in mq-slot [:data :valid]) [])
-        filtered  (if (seq q-str)
-                    (filter #(or (str/includes? (str/upper-case (or (:isin %) "")) q-str)
-                                 (str/includes? (str/upper-case (name (:mic %))) q-str))
-                            all-mq)
-                    (filter #(= cur-isin (:isin %)) all-mq))
+        filtered  (filter #(= cur-isin (:isin %)) all-mq)
         cmp       (venue/compare-venues fx-idx base-ccy filtered)
         iex-qs    (or (get-in iq-slot [:data :valid]) [])]
 
-    ;; Controls row
-    (set-next-item-width 230.0)
-    (let [inst' (combo-search "Instrument" (:selected-inst st) instrument-options)]
-      (when (not= inst' (:selected-inst st))
-        (let [new-isin (first (str/split inst' #" "))
-              def-mic  (default-mic-for new-isin)]
-          (swap! app-state assoc :selected-inst inst' :selected-mic def-mic)
-          (dispatch-all-data!))))
+    ;; Unified instrument selector + Base CCY
+    (render-instrument-selector! st)
     (same-line)
     (set-next-item-width 95.0)
     (let [ccy' (combo-search "Base CCY" (:base-ccy st) ccy-options)]
       (when (not= ccy' (:base-ccy st))
         (swap! app-state assoc :base-ccy ccy')))
-    (same-line)
-    (set-next-item-width 200.0)
-    (let [sq' (input-text "Filter ISIN/MIC" (:search-query st))]
-      (when (not= sq' (:search-query st))
-        (swap! app-state assoc :search-query sq')))
 
-    ;; Instrument identity strip (ASCII separator for B612 Latin glyph set)
-    (separator-text (str (:name cur-inst) "  |  ISIN " (:isin cur-inst)
-                         "  |  FIGI " (or (:figi cur-inst) "-")
+    (render-warnings-banner! warnings)
+
+    ;; Instrument identity strip (dispatched via tagged union :asset-class)
+    (separator-text (str (m/instrument-label instrument)
+                         "  |  Class " (name (:asset-class inst-d))
+                         "  |  FIGI " (or (:figi inst-d) "-")
                          (when-let [sp (:spread-bps cmp)]
                            (format "  |  Cross-Venue Spread: {:.1f} bps" (double sp)))))
 
-    ;; 2x2 Cockpit layout showcasing all 4 Sparcero APIs:
-    ;; Top: EU/UK MiFID II Venues (left 64%) + US Equities IEX (right 35%)
-    ;; Bottom: ISIN Resolver Listings (left 64%) + Central-Bank FX Rates (right 35%)
     (let [avail-w (content-avail-x)
           avail-h (max 340.0 (- (content-avail-y) 8.0))
           top-h   (* avail-h 0.52)
@@ -568,7 +760,7 @@
       (try
         (begin-child-plain "isin-listings-pane" left-w bot-h false)
         (push-font-bold)
-        (text (str "ISIN Resolver Listings (" (count (:listings cur-inst)) " venues for " (:isin cur-inst) ")"))
+        (text (str "ISIN Resolver Listings (" (count (:listings inst-d)) " venues for " (m/instrument-isin instrument) ")"))
         (pop-font)
         (when (begin-table-ex "listings-table" 5 (- bot-h 28.0))
           (table-setup-col "MIC" 70.0)
@@ -577,14 +769,14 @@
           (table-setup-col "Origin" 110.0)
           (table-setup-col "Composite / Share-Class FIGI" 0.0)
           (table-headers-row)
-          (doseq [l (:listings cur-inst)]
+          (doseq [l (:listings inst-d)]
             (table-next-row)
             (table-next-col) (text (name (:mic l)))
             (table-next-col) (text (:ticker l))
             (table-next-col) (text (name (:currency l)))
             (table-next-col) (text (or (:origin l) "-"))
-            (table-next-col) (text (str (or (:composite-figi cur-inst) "-")
-                                        " / " (or (:share-class-figi cur-inst) "-"))))
+            (table-next-col) (text (str (or (:composite-figi inst-d) "-")
+                                        " / " (or (:share-class-figi inst-d) "-"))))
           (end-table))
         (finally (end-child)))
 
@@ -610,24 +802,26 @@
           (end-table))
         (finally (end-child))))))
 
-;; ---------- Tab 2: Trade & Candle Charts (ImPlot) ----------
+;; ---------- Tab 2: Trade & Candle Charts (ImPlot, reactive add-watch uploads) ----------
 
 (defn- render-charts-tab! [st]
-  (let [candles  (current-candles st)
+  (let [cs       (current-candle-series st)
+        candles  (if cs (m/series-candles cs) [])
         trades   (current-trades st)
-        vwap-res (venue/compute-vwap trades)
-        enriched (when (seq candles)
-                   (into [] (bt/indicator-xf {:fast-win (long (:fast-win st))
-                                              :slow-win (long (:slow-win st))})
-                         candles))
-        dec-trades (venue/decimate-points trades 250)]
+        vwap-res (venue/compute-vwap trades)]
 
-    ;; Chart toolbar
-    (set-next-item-width 100.0)
+    ;; Chart toolbar (Interval + Range Preset + Overlays)
+    (set-next-item-width 88.0)
     (let [intv' (combo-search "Interval" (:interval st) interval-options)]
       (when (not= intv' (:interval st))
         (swap! app-state assoc :interval intv')
-        (dispatch-all-data!)))
+        (dispatch-candles-only!)))
+    (same-line)
+    (set-next-item-width 84.0)
+    (let [rng' (combo-search "Range" (:range st) range-options)]
+      (when (not= rng' (:range st))
+        (swap! app-state assoc :range rng')
+        (dispatch-candles-only!)))
     (same-line)
     (let [c? (checkbox "Candles" (:show-candles? st))]
       (when (not= c? (:show-candles? st)) (swap! app-state assoc :show-candles? c?)))
@@ -651,25 +845,8 @@
                                   #(format "  Tape VWAP: {:.2f} {}" (double (:amount %)) (name (:currency %)))
                                   vwap-res)))
 
-    ;; Push series into ImPlot bridge
-    (ohlc-clear! "price")
-    (named-series-clear! "close")
-    (named-series-clear! "sma-fast")
-    (named-series-clear! "sma-slow")
-    (named-series-clear! "vwap")
-    (named-series-clear! "vol")
-    (named-series-clear! "tape")
-
-    (doseq [b enriched]
-      (let [t (:t-sec b)]
-        (ohlc-push! "price" t (:o b) (:h b) (:l b) (:c b))
-        (named-series-push! "close" t (:c b))
-        (named-series-push! "vol" t (:v b))
-        (when-let [sf (:sma-fast b)] (named-series-push! "sma-fast" t sf))
-        (when-let [ss (:sma-slow b)] (named-series-push! "sma-slow" t ss))
-        (when-let [vw (:vwap b)]     (named-series-push! "vwap" t vw))))
-    (doseq [tr dec-trades]
-      (named-series-push! "tape" (:t-sec tr) (get-in tr [:price :amount])))
+    (when cs
+      (render-warnings-banner! (m/series-warnings cs)))
 
     (let [avail-h (max 300.0 (- (content-avail-y) 8.0))
           price-h (* avail-h 0.62)
@@ -677,8 +854,7 @@
           bar-w   (if (> (count candles) 1)
                     (* 0.65 (- (:t-sec (second candles)) (:t-sec (first candles))))
                     60.0)]
-      ;; Primary price chart
-      (when (begin-plot-axes (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) ")")
+      (when (begin-plot-axes (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) " " (:range st) ")")
                              -1.0 price-h "UTC Time" "Price" (not (:log-x? st)) (:log-x? st))
         (if (:show-candles? st)
           (plot-ohlc-candles "price" "OHLC" 0.35
@@ -690,11 +866,10 @@
           (plot-named-line "sma-slow" "SMA Slow" 0.52 0.32 0.78 1.6))
         (when (:show-vwap? st)
           (plot-named-line "vwap" "VWAP" 0.12 0.62 0.62 1.8))
-        (when (and (:show-trades? st) (seq dec-trades))
+        (when (and (:show-trades? st) (seq trades))
           (plot-named-scatter "tape" "MiFID Trades" 3.2 0.92 0.68 0.10 0.85))
         (end-plot))
 
-      ;; Secondary volume histogram
       (when (begin-plot-axes "Volume" -1.0 vol-h "UTC Time" "Shares" (not (:log-x? st)) (:log-x? st))
         (plot-named-bars "vol" "Volume" bar-w 0.28 0.52 0.76 0.65)
         (end-plot)))))
@@ -717,7 +892,7 @@
   (nodes-begin)
   (node-title-color 0.20 0.44 0.68)
   (node-begin 1 "1. Data Source" 20.0 20.0)
-  (text (str (:selected-mic st) " " (:interval st)))
+  (text (str (:selected-mic st) " " (:interval st) " " (:range st)))
   (node-output 11 "candles")
   (node-end)
   (node-title-color-pop)
@@ -741,7 +916,7 @@
   (node-title-color 0.56 0.30 0.66)
   (node-begin 4 "4. Execution" 600.0 20.0)
   (node-input 41 "sig")
-  (text (format "fee {:.0f}bps" (double (:fee-bps st))))
+  (text (format "next-open {:.0f}bps" (double (:fee-bps st))))
   (node-output 42 "fills")
   (node-end)
   (node-title-color-pop)
@@ -763,13 +938,18 @@
   (ensure-backtest!)
   (let [st     @app-state
         bt-res (:bt-result st)
-        avail-w (content-avail-x)
         avail-h (max 300.0 (- (content-avail-y) 8.0))
         left-w  270.0]
 
-    ;; Left sidebar: strategy parameters + EDN persistence
     (try
       (begin-child-bordered "bt-controls" left-w avail-h true)
+      (separator-text "Data Range")
+      (set-next-item-width -1.0)
+      (let [rng' (combo-search "##bt-range" (:range st) range-options)]
+        (when (not= rng' (:range st))
+          (swap! app-state assoc :range rng')
+          (dispatch-candles-only!)))
+
       (separator-text "Strategy")
       (set-next-item-width -1.0)
       (let [s' (combo-search "##strat" (:strategy st) strategy-options)]
@@ -800,6 +980,7 @@
                                    {:schema/version 1
                                     :kpis           (:kpis bt-res)
                                     :trades         (:trades bt-res)
+                                    :warnings       (:warnings bt-res)
                                     :curves         {:equity (:equity-curve bt-res)
                                                      :drawdown (:drawdown-curve bt-res)}})
             (swap! app-state assoc
@@ -811,12 +992,12 @@
 
     (same-line)
 
-    ;; Right workspace: KPI Strip + Equity/Drawdown plots + Trade Ledger (+ optional imnodes)
     (try
       (begin-child-plain "bt-workspace" 0.0 avail-h true)
       (if-not bt-res
         (text "Waiting for candle data...")
         (do
+          (render-warnings-banner! (collect-active-warnings st))
           (render-kpi-strip! (:kpis bt-res))
           (separator)
 
@@ -826,13 +1007,6 @@
               (render-pipeline-graph! st)
               (finally (end-child))))
 
-          (named-series-clear! "equity")
-          (named-series-clear! "dd")
-          (doseq [{:keys [t-sec v]} (:equity-curve bt-res)]
-            (named-series-push! "equity" t-sec v))
-          (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
-            (named-series-push! "dd" t-sec v))
-
           (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 190.0 "UTC Time" (:base-ccy st) true false)
             (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
             (end-plot))
@@ -841,7 +1015,8 @@
             (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
             (end-plot))
 
-          (separator-text (str "Simulated Trade Ledger (" (count (:trades bt-res)) " fills)"))
+          (separator-text (str "Simulated Trade Ledger (" (count (:trades bt-res)) " fills / "
+                               (get-in bt-res [:kpis :trade-count]) " positions)"))
           (when (begin-table-ex "trade-ledger" 6 160.0)
             (table-setup-col "Time" 105.0)
             (table-setup-col "Side" 54.0)

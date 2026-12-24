@@ -1,12 +1,17 @@
 (ns sparcero.core.model
   (:include "cmath")
-  (:require [sparcero.core.result :as r]))
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [sparcero.core.result :as r]))
 
 ;; Canonical EDN domain shapes + smart constructors (Anti-Corruption boundary).
 ;; Every monetary value is tagged with :currency; :GBX (London pence) is
-;; normalized to :GBP (/ 100.0) at ingress so cross-venue spreads never suffer
-;; 100x sub-unit mismatches. Timestamps use Unix seconds (double) for
-;; ImPlotScale_Time compatibility.
+;; normalized to :GBP (/ 100.0) strictly at ingress so cross-venue spreads
+;; and multi-currency candle grouping never suffer 100x sub-unit mismatches.
+;; Timestamps use Unix seconds (double) for ImPlotScale_Time compatibility.
+;; Validated collections and identifiers carry explicit tags (:sparcero/isin,
+;; :sparcero/instrument, :sparcero/candle-series) so illegal states are
+;; unrepresentable downstream.
 
 (def valid-currencies
   #{:AED :AUD :BGN :BND :BRL :BWP :CAD :CHF :CLP :CNY :CZK :DKK :DZD :EUR :GBP
@@ -19,10 +24,69 @@
        (let [d (double x)]
          (== 0.0 (- d d)))))
 
-(defn epoch-sec->iso-date
-  "Pure UTC Unix-seconds -> \"YYYY-MM-DD\" (Howard Hinnant civil-from-days)."
-  [t-sec]
-  (let [z   (+ (long (cpp/floor (/ (double t-sec) 86400.0))) 719468)
+(defn- digit-char? [ch]
+  (let [c (int ch)]
+    (<= 48 c 57)))
+
+(defn- upper-alpha-char? [ch]
+  (let [c (int ch)]
+    (<= 65 c 90)))
+
+(defn- upper-alnum-char? [ch]
+  (or (upper-alpha-char? ch) (digit-char? ch)))
+
+(defn parse-double-str
+  "Pure ClojureNative finite number parser (zero JVM Double/parseDouble).
+   Accepts numbers or trimmed decimal/scientific strings; returns double or nil."
+  [v]
+  (cond
+    (number? v)
+    (when (finite-num? v) (double v))
+
+    (string? v)
+    (let [s (str/trim v)
+          n (count s)]
+      (when (pos? n)
+        (let [valid?
+              (loop [i 0, seen-digit? false, seen-dot? false, seen-exp? false, need-exp-digit? false]
+                (if (= i n)
+                  (and seen-digit? (not need-exp-digit?))
+                  (let [ch (nth s i)]
+                    (cond
+                      (and (or (= ch \+) (= ch \-))
+                           (or (zero? i)
+                               (and seen-exp?
+                                    (let [prev (nth s (dec i))]
+                                      (or (= prev \e) (= prev \E))))))
+                      (recur (inc i) seen-digit? seen-dot? seen-exp? need-exp-digit?)
+
+                      (digit-char? ch)
+                      (recur (inc i) true seen-dot? seen-exp? false)
+
+                      (and (= ch \.) (not seen-dot?) (not seen-exp?))
+                      (recur (inc i) seen-digit? true seen-exp? need-exp-digit?)
+
+                      (and (or (= ch \e) (= ch \E)) seen-digit? (not seen-exp?))
+                      (recur (inc i) seen-digit? seen-dot? true true)
+
+                      :else false))))]
+          (when valid?
+            (let [d (double (cpp/std.atof s))]
+              (when (finite-num? d) d))))))
+
+    :else nil))
+
+(defn- parse-int-slice [s start len]
+  (when (<= (+ start len) (count s))
+    (loop [i 0, acc 0]
+      (if (= i len)
+        acc
+        (let [ch (nth s (+ start i))]
+          (when (digit-char? ch)
+            (recur (inc i) (+ (* acc 10) (- (int ch) 48)))))))))
+
+(defn- civil-from-days [z-in]
+  (let [z   (+ (long z-in) 719468)
         era (quot (if (>= z 0) z (- z 146096)) 146097)
         doe (- z (* era 146097))
         yoe (quot (- (+ doe (- (quot doe 1460)) (quot doe 36524)) (quot doe 146096)) 365)
@@ -32,12 +96,69 @@
         d   (+ (- doy (quot (+ (* 153 mp) 2) 5)) 1)
         m   (+ mp (if (< mp 10) 3 -9))
         y   (+ y0 (if (<= m 2) 1 0))]
+    [y m d]))
+
+(defn- days-from-civil
+  "Howard Hinnant days-from-civil: UTC [y m d] -> days since 1970-01-01."
+  [y-in m-in d-in]
+  (let [y   (if (<= m-in 2) (dec y-in) y-in)
+        era (quot (if (>= y 0) y (- y 399)) 400)
+        yoe (- y (* era 400))
+        doy (+ (quot (+ (* 153 (+ m-in (if (> m-in 2) -3 9))) 2) 5) d-in -1)
+        doe (+ (* yoe 365) (quot yoe 4) (- (quot yoe 100)) doy)]
+    (+ (* era 146097) doe -719468)))
+
+(defn epoch-sec->iso-date
+  "Pure UTC Unix-seconds -> \"YYYY-MM-DD\" (Howard Hinnant civil-from-days)."
+  [t-sec]
+  (let [[y m d] (civil-from-days (long (cpp/floor (/ (double t-sec) 86400.0))))]
     (format "{:04d}-{:02d}-{:02d}" y m d)))
+
+(defn epoch-sec->iso-utc
+  "Pure UTC Unix-seconds -> \"YYYY-MM-DDTHH:MM:SSZ\"."
+  [t-sec]
+  (let [sec-floor (long (cpp/floor (double t-sec)))
+        days      (long (cpp/floor (/ (double sec-floor) 86400.0)))
+        rem-sec   (- sec-floor (* days 86400))
+        hh        (quot rem-sec 3600)
+        mm        (quot (rem rem-sec 3600) 60)
+        ss        (rem rem-sec 60)
+        [y m d]   (civil-from-days days)]
+    (format "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z" y m d hh mm ss)))
+
+(defn iso->epoch-sec
+  "Pure UTC ISO-8601 date/timestamp parser (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[Z]).
+   Returns finite Unix seconds double or nil."
+  [raw]
+  (when (string? raw)
+    (let [s (str/trim raw)
+          n (count s)]
+      (when (and (>= n 10) (= (nth s 4) \-) (= (nth s 7) \-))
+        (let [y (parse-int-slice s 0 4)
+              m (parse-int-slice s 5 2)
+              d (parse-int-slice s 8 2)]
+          (when (and y m d (<= 1 m 12) (<= 1 d 31))
+            (let [base-days (days-from-civil y m d)]
+              (if (= n 10)
+                (double (* base-days 86400))
+                (when (and (>= n 19)
+                           (or (= (nth s 10) \T) (= (nth s 10) \space))
+                           (= (nth s 13) \:)
+                           (= (nth s 16) \:))
+                  (let [hh (parse-int-slice s 11 2)
+                        mm (parse-int-slice s 14 2)
+                        ss (parse-int-slice s 17 2)]
+                    (when (and hh mm ss (<= 0 hh 23) (<= 0 mm 59) (<= 0 ss 59))
+                      (double (+ (* base-days 86400)
+                                 (* hh 3600)
+                                 (* mm 60)
+                                 ss)))))))))))))
 
 (defn norm-ccy-kw [c]
   (cond
-    (keyword? c) c
-    (string? c)  (when (seq c) (keyword c))
+    (keyword? c) (keyword (str/upper-case (name c)))
+    (string? c)  (let [s (str/trim c)]
+                   (when (seq s) (keyword (str/upper-case s))))
     :else        nil))
 
 (defn ->money
@@ -61,7 +182,8 @@
       (r/err :unknown-currency :currency (str "Unsupported currency: " currency)))))
 
 (defn ->candle
-  "Enforces finite OHLCV, v >= 0, l <= min(o,c) <= max(o,c) <= h, and Unix seconds."
+  "Enforces finite OHLCV, v >= 0, l <= min(o,c) <= max(o,c) <= h, and Unix seconds.
+   Normalizes :GBX -> :GBP (/ 100.0) strictly at ingress, preserving :raw-currency :GBX."
   [{:keys [t-sec o h l c v currency mic n]}]
   (let [ccy (norm-ccy-kw currency)]
     (cond
@@ -72,8 +194,9 @@
       (r/err :unknown-currency :currency (str "Unsupported candle currency: " currency))
 
       :else
-      (let [scale (if (= ccy :GBX) 0.01 1.0)
-            norm-ccy (if (= ccy :GBX) :GBP ccy)
+      (let [gbx?     (= ccy :GBX)
+            scale    (if gbx? 0.01 1.0)
+            norm-ccy (if gbx? :GBP ccy)
             o' (* (double o) scale)
             h' (* (double h) scale)
             l' (* (double l) scale)
@@ -92,7 +215,54 @@
                          :v        v'
                          :currency norm-ccy
                          :mic      (if (keyword? mic) mic (keyword (str mic)))}
+                  gbx?      (assoc :raw-currency :GBX)
                   (some? n) (assoc :n (long n)))))))))
+
+;; ---------- Tagged Validated Candle Series (:sparcero/candle-series) ----------
+
+(defn candle-series?
+  "Predicate for a validated, non-empty, sorted :sparcero/candle-series."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :sparcero/candle-series (first x))
+       (map? (second x))
+       (vector? (:candles (second x)))
+       (pos? (count (:candles (second x))))))
+
+(defn ->candle-series
+  "Smart constructor: guarantees non-empty, ascending-sorted validated candles
+   wrapped in [:sparcero/candle-series {:candles [...] :meta {...}}]."
+  ([candles] (->candle-series candles {}))
+  ([candles meta-map]
+   (if (empty? candles)
+     (r/err :empty-series :candles "Candle series must contain at least one valid bar")
+     (let [sorted   (vec (sort-by :t-sec candles))
+           warnings (vec (or (:warnings meta-map) []))]
+       (r/ok [:sparcero/candle-series
+              {:candles sorted
+               :meta    (assoc (or meta-map {}) :warnings warnings)}])))))
+
+(defn series-candles
+  "Extracts the validated candle vector from a :sparcero/candle-series."
+  [cs]
+  (when-not (candle-series? cs)
+    (throw "Expected validated :sparcero/candle-series"))
+  (:candles (second cs)))
+
+(defn series-meta
+  "Extracts the metadata map from a :sparcero/candle-series."
+  [cs]
+  (when-not (candle-series? cs)
+    (throw "Expected validated :sparcero/candle-series"))
+  (:meta (second cs)))
+
+(defn series-warnings
+  "Extracts the monoidal :warnings vector from a :sparcero/candle-series."
+  [cs]
+  (vec (or (:warnings (series-meta cs)) [])))
+
+;; ---------- Trades, Quotes, FX ----------
 
 (defn ->trade
   "Constructs a canonical microsecond-timestamped MiFID II trade print."
@@ -158,17 +328,166 @@
              :source     (str (or source "unknown"))
              :via        (when via (norm-ccy-kw via))}))))
 
+;; ---------- ISO-6166 ISIN Smart Constructor (:sparcero/isin) ----------
+
+(defn- char->iso6166-digits
+  "Expands '0'-'9' -> [d] and 'A'-'Z' (10..35) -> [tens ones]."
+  [ch]
+  (let [code (int ch)]
+    (cond
+      (<= 48 code 57) [(- code 48)]
+      (<= 65 code 90) (let [v (+ 10 (- code 65))]
+                        [(quot v 10) (rem v 10)])
+      :else nil)))
+
+(defn- valid-isin-shape?
+  "Checks exact 12-char ISO-6166 shape: 2 letters + 9 alnum + 1 digit."
+  [s]
+  (and (string? s)
+       (= 12 (count s))
+       (upper-alpha-char? (nth s 0))
+       (upper-alpha-char? (nth s 1))
+       (every? upper-alnum-char? (subs s 2 11))
+       (digit-char? (nth s 11))))
+
+(defn- valid-iso6166-luhn? [isin-str]
+  (when-let [digits (seq (mapcat char->iso6166-digits isin-str))]
+    (let [sum (->> (reverse digits)
+                   (map-indexed (fn [idx d]
+                                  (if (odd? idx)
+                                    (let [x (* 2 d)] (+ (quot x 10) (rem x 10)))
+                                    d)))
+                   (reduce + 0))]
+      (zero? (rem sum 10)))))
+
+(defn isin? [x]
+  (and (vector? x) (= 2 (count x)) (= :sparcero/isin (first x)) (string? (second x))))
+
+(defn ->isin
+  "Smart constructor: normalizes and validates 12-char ISO-6166 shape + Luhn check digit.
+   Accepts raw strings or already-validated [:sparcero/isin s] values."
+  [raw]
+  (if (isin? raw)
+    (r/ok raw)
+    (let [s (when (string? raw) (str/upper-case (str/trim raw)))]
+      (cond
+        (not (valid-isin-shape? s))
+        (r/err :invalid-isin :isin
+               (str "Malformed ISIN (expected 2 letters + 9 alnum + 1 digit): " raw))
+
+        (not (valid-iso6166-luhn? s))
+        (r/err :invalid-isin :isin
+               (str "Invalid ISO-6166 check digit for ISIN: " s))
+
+        :else
+        (r/ok [:sparcero/isin s])))))
+
+(defn isin-str
+  "Extracts canonical 12-character ISIN string from a validated :sparcero/isin."
+  [x]
+  (when-not (isin? x)
+    (throw "Expected validated :sparcero/isin"))
+  (second x))
+
+;; ---------- Tagged-Union Instrument (:sparcero/instrument) ----------
+
+(defn- non-empty-str? [v]
+  (and (string? v) (not (str/blank? v))))
+
+(defn- normalize-venues [venues listings]
+  (let [from-v (keep (fn [m] (when m (if (keyword? m) m (keyword (str/upper-case (str m))))))
+                     (or venues []))
+        from-l (keep :mic (or listings []))]
+    (vec (distinct (concat from-v from-l)))))
+
+(defn instrument? [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :sparcero/instrument (first x))
+       (map? (second x))
+       (contains? #{:equity :fixed-income :venue-derived} (:asset-class (second x)))))
+
+(defn ->equity
+  "Smart constructor for equity instruments requiring a non-empty :ticker."
+  [{:keys [isin ticker figi composite-figi share-class-figi name venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (if-not (non-empty-str? ticker)
+               (r/err :invalid-instrument :ticker "Equity instrument requires a non-empty :ticker")
+               (let [t-clean (str/trim ticker)]
+                 (r/ok [:sparcero/instrument
+                        {:asset-class      :equity
+                         :isin             valid-isin
+                         :ticker           t-clean
+                         :figi             (when (non-empty-str? figi) (str/trim figi))
+                         :composite-figi   (when (non-empty-str? composite-figi) (str/trim composite-figi))
+                         :share-class-figi (when (non-empty-str? share-class-figi) (str/trim share-class-figi))
+                         :name             (if (non-empty-str? name) (str/trim name) t-clean)
+                         :venues           (normalize-venues venues listings)
+                         :listings         (vec (or listings []))}]))))))
+
+(defn ->fixed-income
+  "Smart constructor for EU bonds, derivatives & structured products without equity tickers."
+  [{:keys [isin name figi composite-figi share-class-figi currency maturity venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (r/ok [:sparcero/instrument
+                    {:asset-class      :fixed-income
+                     :isin             valid-isin
+                     :name             (if (non-empty-str? name) (str/trim name) (isin-str valid-isin))
+                     :figi             (when (non-empty-str? figi) (str/trim figi))
+                     :composite-figi   (when (non-empty-str? composite-figi) (str/trim composite-figi))
+                     :share-class-figi (when (non-empty-str? share-class-figi) (str/trim share-class-figi))
+                     :currency         (when currency (norm-ccy-kw currency))
+                     :maturity         maturity
+                     :venues           (normalize-venues venues listings)
+                     :listings         (vec (or listings []))}]))))
+
+(defn ->venue-derived
+  "Fallback constructor when ISIN Mapper returns 404 but MiFID II returns live venue quotes."
+  [{:keys [isin venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (let [vs (normalize-venues venues listings)]
+               (if (empty? vs)
+                 (r/err :no-venues :venues "Cannot derive instrument with zero MiFID venues")
+                 (r/ok [:sparcero/instrument
+                        {:asset-class :venue-derived
+                         :isin        valid-isin
+                         :name        (isin-str valid-isin)
+                         :venues      vs
+                         :listings    (vec (or listings []))}]))))))
+
 (defn ->instrument
-  [{:keys [isin figi composite-figi share-class-figi name ticker listings]}]
-  (if (or (not (string? isin)) (empty? isin))
-    (r/err :invalid-isin :isin "ISIN must be a non-empty string")
-    (r/ok {:isin             isin
-           :figi             figi
-           :composite-figi   composite-figi
-           :share-class-figi share-class-figi
-           :name             (or name isin)
-           :ticker           ticker
-           :listings         (vec (or listings []))})))
+  "Dispatches to ->equity or ->fixed-income based on presence of a non-empty :ticker."
+  [{:keys [ticker] :as m}]
+  (if (non-empty-str? ticker)
+    (->equity m)
+    (->fixed-income m)))
+
+(defn instrument-data [inst]
+  (when-not (instrument? inst)
+    (throw "Expected validated :sparcero/instrument"))
+  (second inst))
+
+(defn instrument-isin [inst]
+  (isin-str (:isin (instrument-data inst))))
+
+(defn instrument-asset-class [inst]
+  (:asset-class (instrument-data inst)))
+
+(defn instrument-label [inst]
+  (let [{:keys [asset-class isin ticker name]} (instrument-data inst)
+        code (isin-str isin)]
+    (case asset-class
+      :equity        (str ticker " (" code ")")
+      :fixed-income  (str name " [" code "]")
+      :venue-derived (str code " (MiFID)"))))
+
+(defn default-venue-mic
+  "Auto-selects the first available venue MIC on an instrument (never assumes :XETR)."
+  [inst]
+  (first (:venues (instrument-data inst))))
 
 ;; ---------- Currency-Safe Arithmetic ----------
 

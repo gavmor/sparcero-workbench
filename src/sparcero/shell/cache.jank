@@ -3,22 +3,25 @@
   (:require [clojure.string :as str]
             [sparcero.core.result :as r]))
 
-;; Disk EDN cache + ETag persistence + safe EDN file IO.
+;; Disk EDN cache + ETag persistence + safe text/EDN file IO.
 ;; Uses Cosmopolitan POSIX fs via fs_bridge.hpp and std::filesystem.
+
+(defn read-text-file [path]
+  (try
+    (if (cpp/std.filesystem.exists (cpp/std.filesystem.path. path))
+      (r/ok (slurp path))
+      (r/err :not-found :file (str "File not found: " path)))
+    (catch cpp/std.exception _
+      (r/err :io-error :file (str "Failed to read file: " path)))))
 
 (defn read-edn-safe [s]
   (try
     (r/ok (binding [*read-eval* false] (read-string s)))
-    (catch cpp/std.exception e
+    (catch cpp/std.exception _
       (r/err :edn-parse :edn "Failed to parse EDN payload"))))
 
 (defn read-edn-file [path]
-  (try
-    (if (cpp/std.filesystem.exists (cpp/std.filesystem.path. path))
-      (read-edn-safe (slurp path))
-      (r/err :not-found :file (str "File not found: " path)))
-    (catch cpp/std.exception e
-      (r/err :io-error :file (str "Failed to read file: " path)))))
+  (r/rbind (read-text-file path) read-edn-safe))
 
 (defn ensure-dir! [dir]
   (try
@@ -31,14 +34,17 @@
     (when (pos? idx)
       (subs path 0 idx))))
 
-(defn write-edn-file! [path data]
+(defn write-text-file! [path text]
   (when-let [dir (parent-dir path)]
     (ensure-dir! dir))
   (try
-    (spit path (pr-str data))
+    (spit path text)
     (r/ok path)
     (catch cpp/std.exception _
       (r/err :io-error :file (str "Failed to write file: " path)))))
+
+(defn write-edn-file! [path data]
+  (write-text-file! path (pr-str data)))
 
 (defn list-edn-files [dir]
   (let [raw (cpp/fs.list_dir dir)]

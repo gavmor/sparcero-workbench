@@ -3,7 +3,8 @@
             [sparcero.core.result :as r]))
 
 ;; Pure declarative hypothesis runner: Cartesian parameter grid expansion,
-;; falsification acceptance verdicts, and CLI flag -> hypothesis desugaring.
+;; falsification acceptance verdicts, monoidal :warnings propagation,
+;; and CLI flag -> hypothesis desugaring.
 
 (defn expand-param-grid
   "Expands any vector-valued entry in `params-map` into a sequence of
@@ -49,8 +50,8 @@
 (defn cli-flags->hypothesis
   "Desugars quick CLI flags into the exact same canonical hypothesis map
    used by `--spec <file.edn>`."
-  [{:keys [strategy isin mic ticker interval capital base-ccy fee-bps slippage-bps
-           fast slow z-band fx-hedged?]}]
+  [{:keys [strategy isin mic ticker interval range currency capital base-ccy
+           fee-bps slippage-bps fast slow z-band fx-hedged? fill-timing]}]
   (let [strat-kw (case (str strategy)
                    "sma"            :sma-crossover
                    "sma-crossover"  :sma-crossover
@@ -59,20 +60,28 @@
                    "vwap"           :vwap-reversion
                    "vwap-reversion" :vwap-reversion
                    "buy-and-hold"   :buy-and-hold
-                   (keyword (or strategy "sma-crossover")))]
+                   (keyword (or strategy "sma-crossover")))
+        ft-kw    (cond
+                   (keyword? fill-timing) fill-timing
+                   (= "same-close" fill-timing) :same-close
+                   (= "next-open" fill-timing) :next-open
+                   :else :next-open)]
     {:schema/version  1
      :hypothesis/id   (str (or ticker isin "sap") "-" (name strat-kw))
      :hypothesis/note "Constructed from CLI flags"
-     :universe        {:instrument {:isin   (or isin "DE0007164600")
-                                    :mic    (if (keyword? mic) mic (keyword (or mic "XETR")))
-                                    :ticker (or ticker "SAP")}
-                       :interval   (or interval "5m")
-                       :data-mode  :auto}
+     :universe        (cond-> {:instrument {:isin   (or isin "DE0007164600")
+                                            :mic    (if (keyword? mic) mic (keyword (or mic "XETR")))
+                                            :ticker (or ticker "SAP")}
+                               :interval   (or interval "5m")
+                               :data-mode  :auto}
+                        range    (assoc :range range)
+                        currency (assoc :currency currency))
      :execution       {:initial-capital (double (or capital 10000.0))
                        :base-ccy        (if (keyword? base-ccy) base-ccy (keyword (or base-ccy "EUR")))
                        :fee-bps         (double (or fee-bps 5.0))
                        :slippage-bps    (double (or slippage-bps 2.0))
                        :position-pct    1.0
+                       :fill-timing     ft-kw
                        :fx-hedged?      (boolean fx-hedged?)}
      :strategy        {:name   strat-kw
                        :params (cond-> {}
@@ -82,15 +91,15 @@
      :acceptance      {}}))
 
 (defn run-hypothesis
-  "Purely executes a single-run or grid-sweep hypothesis against validated
-   `candles` and `fx-rate-fn`. Returns [:ok result-map] or [:err ...]."
+  "Purely executes a single-run or grid-sweep hypothesis against a validated
+   `:sparcero/candle-series` and `fx-rate-fn`. Returns [:ok result-map] or [:err ...]."
   [{:keys [hypothesis/id execution strategy acceptance] :as spec}
-   provenance candles fx-rate-fn {:keys [include-curves? run-at run-id]}]
+   provenance candle-series fx-rate-fn {:keys [include-curves? run-at run-id]}]
   (let [param-grid (expand-param-grid (or (:params strategy) {}))
         bench-key  (:beat-benchmark acceptance)
         bench-res  (when bench-key
                      (bt/run-backtest (assoc execution :strategy bench-key)
-                                      candles fx-rate-fn))
+                                      candle-series fx-rate-fn))
         bench-kpis (when (and bench-res (r/ok? bench-res))
                      (get-in bench-res [1 :kpis]))
         sweep?     (> (count param-grid) 1)
@@ -100,15 +109,16 @@
                                              {:strategy (:name strategy)}
                                              (select-keys strategy [:buy :sell])
                                              p)]
-                        (r/rmap (bt/run-backtest bt-params candles fx-rate-fn)
-                                (fn [{:keys [kpis equity-curve drawdown-curve trades]}]
+                        (r/rmap (bt/run-backtest bt-params candle-series fx-rate-fn)
+                                (fn [{:keys [kpis equity-curve drawdown-curve trades warnings]}]
                                   (cond-> {:run/id     run-id
                                            :run/at     run-at
                                            :hypothesis (assoc-in spec [:strategy :params] p)
                                            :provenance provenance
                                            :verdict    (evaluate-acceptance (or acceptance {}) kpis bench-kpis)
                                            :kpis       kpis
-                                           :trades     trades}
+                                           :trades     trades
+                                           :warnings   (vec (or warnings []))}
                                     (or include-curves? (not sweep?))
                                     (assoc :curves {:equity   equity-curve
                                                     :drawdown drawdown-curve}))))))
@@ -121,5 +131,6 @@
                  :hypothesis/id  id
                  :sweep-count    (count results)
                  :any-passed?    (boolean (some #(get-in % [:verdict :passed?]) results))
+                 :warnings       (vec (or (:warnings (first results)) []))
                  :runs           results}
                 (assoc (first results) :schema/version 1)))))))

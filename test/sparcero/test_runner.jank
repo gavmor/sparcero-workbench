@@ -24,8 +24,8 @@
     (println "==> acceptance scenario catalog (kit.scenarios)")
     (doseq [[sname ok?] (sc/run-catalog)]
       (check! (str "scenario: " sname) true ok?))
-    (check! "podcast workflow recorded gaps count" 19 (count (sc/recorded-gaps)))
-    (check! "podcast gaps sequentially numbered 1..19" (vec (range 1 20)) (mapv :id (sc/recorded-gaps)))
+    (check! "podcast workflow recorded gaps count (Gap #1 closed in Wave 1)" 18 (count (sc/recorded-gaps)))
+    (check! "podcast gaps sequentially numbered 2..19" (vec (range 2 20)) (mapv :id (sc/recorded-gaps)))
     (println (str "\nTotal: " @passed " passed, " @failed " failed"))
     (when (pos? @failed)
       (cpp/std.exit 1))))

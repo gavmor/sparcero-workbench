@@ -1,12 +1,17 @@
 (ns sparcero.core.result)
 
-;; Two-track Result combinators: [:ok value] | [:err {:code kw :field kw :msg str}].
+;; Two-track Result combinators: [:ok value] | [:err {:code kw :field kw :msg str ...}].
 ;; Keeps domain calculations free of exceptions and magic sentinel numbers.
+;; Also houses bottom-layer batch/applicative validation (decode-batch, validate-all)
+;; and the monoidal :warnings envelope shared across O1, O2, O3, and O4.
 
 (defn ok [v] [:ok v])
 
-(defn err [code field msg]
-  [:err {:code code :field field :msg msg}])
+(defn err
+  ([code field msg]
+   [:err {:code code :field field :msg msg}])
+  ([code field msg extra]
+   [:err (merge {:code code :field field :msg msg} extra)]))
 
 (defn ok? [res]
   (and (vector? res) (= :ok (first res))))
@@ -39,3 +44,57 @@
   (if (ok? res)
     (on-ok (second res))
     (on-err (second res))))
+
+;; ---------- Monoidal :warnings Envelope ----------
+
+(defn warn
+  "Constructs a canonical non-fatal diagnostic entry for :warnings vectors."
+  ([code msg] (warn code msg {}))
+  ([code msg meta-map]
+   {:code code :msg msg :meta (or meta-map {})}))
+
+(defn merge-warnings
+  "Monoidal vector concatenation over any number of warning collections."
+  [& ws]
+  (reduce (fn [acc w]
+            (if (seq w) (into acc w) acc))
+          []
+          ws))
+
+;; ---------- Bottom-Layer Batch & Applicative Accumulating Validation ----------
+
+(defn decode-batch
+  "Applies row->res to every row, partitioning into {:valid [...] :errors [...]}."
+  [row->res rows]
+  (reduce (fn [acc raw]
+            (reither #(update acc :errors conj %)
+                     #(update acc :valid conj %)
+                     (row->res raw)))
+          {:valid [] :errors []}
+          rows))
+
+(defn validate-all
+  "Applicative Traverse (TraverseA) over `coll` using transducer `xf` where each
+   step emits [:ok val] or [:err err-map]. Accumulates ALL errors in a single pass
+   and rejects the batch if empty or any error occurred."
+  [xf coll]
+  (let [{:keys [valid errors]}
+        (transduce xf
+                   (completing
+                    (fn [acc res]
+                      (if (ok? res)
+                        (update acc :valid conj (second res))
+                        (update acc :errors conj (second res)))))
+                   {:valid [] :errors []}
+                   coll)]
+    (cond
+      (seq errors)
+      (err :validation-failed :rows
+           (str (count errors) " invalid row(s) encountered")
+           {:errors errors})
+
+      (empty? valid)
+      (err :empty-input :rows "No valid rows found")
+
+      :else
+      (ok valid))))
