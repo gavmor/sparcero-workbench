@@ -133,4 +133,7 @@
                    (= (last bars) (last decimated))))
       (check! "export -> ingest CSV round-trip preserves bar count" true
               (and (= :ok te) (= :ok ti) (m/candle-series? cs2)
-                   (= (count bars) (count (m/series-candles cs2))))))))
+                   (= (count bars) (count (m/series-candles cs2)))))
+      (check! "unsupported export format returns [:err :unsupported-format] (never throws)" true
+              (let [bad (export/export-rows :xml :candles cs)]
+                (and (r/err? bad) (= :unsupported-format (get-in bad [1 :code]))))))))

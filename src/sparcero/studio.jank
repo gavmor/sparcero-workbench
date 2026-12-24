@@ -145,7 +145,25 @@
    ;; Pure transport state machine state
    :tx               (sm/initial-state)})
 
-(def app-state (atom initial-studio-state))
+(defn valid-studio-state?
+  "Atom :validator enforcing structural Studio invariants before any swap! commits."
+  [st]
+  (let [candles-data (get-in st [:tx :slots :candles :data])
+        inst-data    (get-in st [:tx :slots :resolve-isin :data])]
+    (boolean
+     (and (map? st)
+          (contains? #{:explorer :charts :backtest} (:active-tab st))
+          (contains? api/range-presets (:range st))
+          (m/finite-num? (:initial-capital st))
+          (pos? (double (:initial-capital st)))
+          (m/finite-num? (:fee-bps st))
+          (>= (double (:fee-bps st)) 0.0)
+          (m/finite-num? (:slippage-bps st))
+          (>= (double (:slippage-bps st)) 0.0)
+          (or (nil? candles-data) (m/candle-series? candles-data))
+          (or (nil? inst-data) (m/instrument? inst-data))))))
+
+(def app-state (atom initial-studio-state :validator valid-studio-state?))
 
 (defn- selected-isin [st]
   (let [s (str/trim (or (:selected-inst st) ""))]
@@ -267,8 +285,19 @@
       (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
         (named-series-push! "dd" t-sec v)))))
 
-(defn- install-plot-watch! []
-  (add-watch app-state :studio/plot-sync
+(def plot-watch-key :studio/plot-sync)
+
+(defn uninstall-plot-watch!
+  "Detaches the reactive ImPlot watch cleanly for REPL reloads or teardown."
+  []
+  (remove-watch app-state plot-watch-key))
+
+(defn- install-plot-watch!
+  "Installs an idempotent reactive watch on `app-state` that inspects ONLY
+   `old-st` and `new-st` plot slices (never derefs `@app-state`)."
+  []
+  (uninstall-plot-watch!)
+  (add-watch app-state plot-watch-key
              (fn [_ _ old-st new-st]
                (when (not= (chart-plot-slice old-st) (chart-plot-slice new-st))
                  (upload-chart-buffers! new-st))

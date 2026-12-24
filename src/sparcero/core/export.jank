@@ -103,27 +103,30 @@
                 :source     (:source fx)
                 :via        (:via fx)})}})
 
-;; ---------- Open Multimethod for Output Formats ----------
+;; ---------- Data-Driven Format Dispatch Table (avoids defmulti defonce reload traps) ----------
 
-(defmulti serialize
-  "Serializes normalized `rows` according to `columns` for `fmt` (:csv | :jsonl)."
-  (fn [fmt _columns _rows] fmt))
-
-(defmethod serialize :csv
-  [_ columns rows]
+(defn- serialize-csv [columns rows]
   (let [header (str/join "," (map name columns))
         lines  (map (partial row->csv-line columns) rows)]
     (str (str/join "\n" (cons header lines)) "\n")))
 
-(defmethod serialize :jsonl
-  [_ columns rows]
+(defn- serialize-jsonl [columns rows]
   (if (empty? rows)
     ""
     (str (str/join "\n" (map (partial row->json-line columns) rows)) "\n")))
 
-(defmethod serialize :default
-  [fmt _ _]
-  (r/err :unsupported-format :format (str "Unsupported export format: " fmt)))
+(def formatters
+  "Plain dispatch table mapping format keywords (:csv | :jsonl) to pure serializers."
+  {:csv   serialize-csv
+   :jsonl serialize-jsonl})
+
+(defn serialize
+  "Serializes normalized `rows` according to `columns` for `fmt` (:csv | :jsonl).
+   Returns [:ok str] or [:err {:code :unsupported-format ...}] (never throws)."
+  [fmt columns rows]
+  (if-let [fmt-fn (get formatters fmt)]
+    (r/ok (fmt-fn columns rows))
+    (r/err :unsupported-format :format (str "Unsupported export format: " fmt))))
 
 (defn export-rows
   "Pure entry point: returns [:ok serialized-str] or [:err ...].
@@ -132,9 +135,6 @@
   (if-let [{:keys [columns row-fn]} (get export-schemas entity-key)]
     (let [raw-rows (if (and (= entity-key :candles) (m/candle-series? rows))
                      (m/series-candles rows)
-                     rows)
-          out      (serialize fmt columns (map row-fn raw-rows))]
-      (if (r/err? out)
-        out
-        (r/ok out)))
+                     rows)]
+      (serialize fmt columns (map row-fn raw-rows)))
     (r/err :unsupported-entity :entity (str "Unsupported export entity: " entity-key))))

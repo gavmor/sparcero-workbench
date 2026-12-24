@@ -58,7 +58,9 @@
 (defn map-accum-xf
   "Stateful transducer combinator (scan/mapAccum): encapsulates 3-arity transducer
    protocol and volatile! cell once, threading `init` through
-   (step-fn state x) -> [next-state out]."
+   (step-fn state x) -> [next-state out].
+   IMPORTANT: Never `def` a realized transducer returned by `map-accum-xf`; always
+   construct fresh inside a factory (e.g. `indicator-xf`) per `transduce` run."
   [init step-fn]
   (fn [rf]
     (let [st (volatile! init)]
@@ -125,7 +127,9 @@
 
 (defn running-vwap-xf
   "Transducer attaching session-resetting :vwap. Defaults `session-key-fn` to
-   UTC calendar day (`m/epoch-sec->iso-date`)."
+   UTC calendar day (`m/epoch-sec->iso-date`), which fits EU/UK (08:00-16:35 UTC)
+   and US (13:30-20:00 UTC) regular sessions; inject a custom `session-key-fn`
+   for Asian or 24h futures sessions crossing 00:00 UTC."
   ([] (running-vwap-xf m/epoch-sec->iso-date))
   ([session-key-fn]
    (map-accum-xf {:session nil :cum-pv 0.0 :cum-v 0.0}
@@ -142,9 +146,10 @@
 ;; ---------- Advisory-Only Data Anomaly Scanner (O2 Split-Cliff Detector) ----------
 
 (defn detect-data-anomalies
-  "Pure pre-backtest scan over consecutive candles: emits structured
+  "Pure pre-backtest heuristic scan over consecutive candles: emits advisory
    :suspected-unadjusted-split warnings whenever |o[t]/c[t-1] - 1| >= 0.40
-   (ratio <= 0.60 or ratio >= 1.67). Never mutates raw bar prices."
+   (ratio <= 0.60 or ratio >= 1.67). Heuristic only (cannot distinguish a split
+   from a sharp gap/crash without corporate-action metadata); never mutates prices."
   [candles]
   (if (< (count candles) 2)
     []
@@ -160,7 +165,7 @@
               (if (or (<= ratio 0.60) (>= ratio 1.67))
                 (let [dt (m/epoch-sec->iso-date (:t-sec curr))
                       w  (r/warn :suspected-unadjusted-split
-                                 (format "WARNING: suspected unadjusted split on {} (prev close {:.2f} -> open {:.2f}, ratio {:.3f}). Use --csv / --jsonl for split-adjusted data."
+                                 (format "WARNING: suspected unadjusted split (heuristic; could also be a sharp gap/crash) on {} (prev close {:.2f} -> open {:.2f}, ratio {:.3f}). Use --csv / --jsonl for split-adjusted data."
                                          dt prevc open ratio)
                                  {:t-sec      (:t-sec curr)
                                   :date       dt
