@@ -63,7 +63,7 @@
               [] (facade/check-surface (surf/charts-toolbar-surface st ["XETR" "XPAR"] ["Auto" "EUR" "GBP"])))
       (check! (str "tape-toolbar-surface valid (" label ")")
               [] (facade/check-surface (surf/tape-toolbar-surface st ["XETR" "XPAR"] ["ALL" "XETA" "XEMA"] ["Auto" "EUR"]
-                                                                  {:page 0 :total-pages 3 :total 126})))
+                                                                  {:total 126 :block-count 6})))
       (check! (str "backtest-controls-surface valid (" label ")")
               [] (facade/check-surface (surf/backtest-controls-surface st)))
       (check! (str "error-modal-surface valid (" label ")")
@@ -75,15 +75,15 @@
         fast-desc  (surf/control-by-id bt-no-res :bt-fast-win)
         ft-desc    (surf/control-by-id bt-no-res :bt-fill-timing)
         tape-empty (surf/tape-toolbar-surface base-state ["SINT"] ["ALL"] ["Auto"]
-                                              {:page 0 :total-pages 1 :total 0})
-        tape-prev  (surf/control-by-id tape-empty :tape-prev)
+                                              {:total 0 :block-count 0})
+        tape-blk   (surf/control-by-id tape-empty :tape-next-block)
         tape-exp   (surf/control-by-id tape-empty :tape-export-csv)]
     (check! "disabled Save Result EDN carries :disabled-reason"
             true (string? (:disabled-reason save-dis)))
     (check! "disabled Save Result EDN simulates to nil"
             nil (facade/simulate-select save-dis nil))
-    (check! "disabled Prev Page on page 0 simulates to nil"
-            nil (facade/simulate-select tape-prev nil))
+    (check! "disabled Next Block on zero blocks simulates to nil"
+            nil (facade/simulate-select tape-blk nil))
     (check! "disabled Export Tape CSV on empty tape simulates to nil"
             nil (facade/simulate-select tape-exp nil))
     (check! "bounded-numeric clamps out-of-range Ctrl+Click value"

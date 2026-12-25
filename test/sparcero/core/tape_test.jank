@@ -125,4 +125,18 @@
             true (and (= :ok ej)
                       (= 126 (count jsl-lns))
                       (str/includes? (first jsl-lns) "\"iso_utc_us\":")
-                      (str/includes? (first jsl-lns) "\"segment_mic\":\"XETA\"")))))
+                      (str/includes? (first jsl-lns) "\"segment_mic\":\"XETA\""))))
+
+  ;; 9. RFC #2: next-block-index wrap-around and expand-sample-tape
+  (let [sap-tape (sample/load-sample-trades "DE0007164600" :XETR)
+        b0       (tape/next-block-index sap-tape nil 50000.0)
+        b1       (tape/next-block-index sap-tape b0 50000.0)
+        none-b   (tape/next-block-index sap-tape nil 1e9)
+        big-tp   (sample/expand-sample-tape sap-tape 500)]
+    (check! "RFC #2: next-block-index finds first block print (>= 50k)" true (and (some? b0) (>= b0 0)))
+    (check! "RFC #2: next-block-index advances past prior block" true (and (some? b1) (not= b0 b1)))
+    (check! "RFC #2: next-block-index returns nil when no block meets threshold" nil none-b)
+    (check! "RFC #2: expand-sample-tape produces 500 sorted prints with block at #250"
+            true (and (m/trade-tape? big-tp)
+                      (= 500 (count (m/tape-trades big-tp)))
+                      (= 250 (tape/next-block-index big-tp 0 50000.0))))))

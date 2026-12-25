@@ -165,33 +165,33 @@
         (finally
           (at/stop-studio! ctx))))))
 
-(deftest o5-microsecond-tape-segments-xlon-paging-and-export-test
-  (testing "Wave 2 (O5): Tape tab renders SAP XETA/XEMA segments with O(1) pagination + CSV export, AZN XLON string-encoded GBP/USD filtering, and quiet Bund empty state"
+(deftest o5-microsecond-tape-segments-xlon-clipper-and-export-test
+  (testing "Wave 2 (O5 + RFC #2): Tape tab renders SAP XETA/XEMA segments with ImGuiListClipper continuous scroll + Next Block jump + CSV export, AZN XLON GBP/USD filtering, and quiet Bund empty state"
     (let [ctx (at/start-studio! {:mock? true})]
       (try
-        (testing "SAP XETR Tape shows 126 prints across 3 pages, XETA & XEMA segments, paginates, filters XEMA, and exports CSV"
+        (testing "SAP XETR Tape shows 126 prints (virtualized scroll), XETA & XEMA segments, Next Block jump, filters XEMA, and exports CSV"
           (at/open-tab! ctx :tape)
           (let [labels (at/visible-labels ctx)]
             (is (contains? labels "Segment") "Expected Segment selector on Tape tab")
             (is (contains? labels "Currency") "Expected Currency selector on Tape tab")
+            (is (contains? labels "Next Block (>= 50k)") "Expected Next Block (>= 50k) jump button")
             (is (contains? labels "Export Tape CSV") "Expected Export Tape CSV button"))
-          (is (seq (at/visible-labels-matching ctx ["Page 1 / 3"]))
-              (str "Expected 3 pages for 126 SAP prints; got: "
-                   (pr-str (at/visible-labels-matching ctx ["Page"]))))
+          (is (seq (at/visible-labels-matching ctx ["Showing 126 prints (virtualized scroll)"]))
+              (str "Expected virtualized 126-print SAP tape; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Showing" "prints"]))))
           (is (seq (at/visible-labels-matching ctx ["XEMA:" "XETA:"]))
               "Expected XETA and XEMA segment counts in Tape KPI strip")
           (when (= :xvfb (:backend ctx))
             (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-o5-tape-sap.png")))))
 
-          (at/next-tape-page! ctx)
-          (is (seq (at/visible-labels-matching ctx ["Page 2 / 3"]))
-              "Expected Next Page to advance to Page 2 / 3")
+          (at/next-tape-block! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Focus row #"]))
+              (str "Expected Next Block jump to focus a block row; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Focus" "Showing"]))))
 
           (at/select-segment! ctx "XEMA")
           (is (seq (at/visible-labels-matching ctx ["Segment: XEMA"]))
               "Expected Segment filter to narrow tape to XEMA")
-          (is (seq (at/visible-labels-matching ctx ["Page 1 / 1"]))
-              "Expected segment filter to reset pagination to Page 1 / 1")
 
           (at/export-tape-csv! ctx)
           (is (seq (at/visible-labels-matching ctx ["Exported"]))
@@ -202,11 +202,11 @@
           (at/select-preset! ctx "GB0009895292 (AZN)")
           (is (seq (at/visible-labels-matching ctx ["WARN: dropped-series"]))
               "Expected monoidal amber :dropped-series warning for AZN XLON 2 USD prints")
-          (is (seq (at/visible-labels-matching ctx ["54 prints"]))
+          (is (seq (at/visible-labels-matching ctx ["Showing 54 prints"]))
               (str "Expected 54 dominant GBP prints on AZN XLON; got: "
                    (pr-str (at/visible-labels-matching ctx ["prints"]))))
           (at/select-currency! ctx "USD")
-          (is (seq (at/visible-labels-matching ctx ["2 prints"]))
+          (is (seq (at/visible-labels-matching ctx ["Showing 2 prints"]))
               (str "Expected 2 minority USD prints on explicit USD override; got: "
                    (pr-str (at/visible-labels-matching ctx ["prints"])))))
 
@@ -216,6 +216,47 @@
               "Expected clean empty-tape notice for quiet bond day")
           (is (empty? (at/visible-labels-matching ctx ["NET ERROR"]))
               "Empty/404 bond tape must never flash red NET ERROR"))
+        (finally
+          (at/stop-studio! ctx))))))
+
+(deftest o5-virtualized-28k-tape-clipper-scroll-test
+  (testing "RFC #2 (Kit 0.4.3 ImGuiListClipper + td/wheel!): 28,398-print tape clips O(visible) widgets, scrolls smoothly mid-tape with sticky headers, and jumps to Next Block"
+    (let [ctx (at/start-studio! {:mock? true
+                                 :env   {"SPARCERO_TAB"              "tape"
+                                         "SPARCERO_SYNTH_TAPE_COUNT" "28398"}})]
+      (try
+        (at/step! ctx 4)
+        (let [ws0     (at/visible-widgets ctx)
+              labels0 (set (map :label ws0))]
+          (is (seq (at/visible-labels-matching ctx ["Showing 28398 prints (virtualized scroll)"]))
+              (str "Expected 28,398 synthetic prints loaded; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Showing" "prints"]))))
+          (is (< (count ws0) 400)
+              (str "Expected ImGuiListClipper to bound visible widgets (< 400) on 28,398 rows; got: "
+                   (count ws0)))
+          (is (contains? labels0 "SYNTH-0")
+              "Expected initial opening print SYNTH-0 visible at top of tape")
+
+          ;; Scroll down aggressively with td/wheel! over an active row in the clipped table
+          (at/wheel! ctx "SYNTH-0" -30.0)
+          (let [ws1     (at/visible-widgets ctx)
+                labels1 (set (map :label ws1))
+                synths  (filter #(and (string? %) (str/starts-with? % "SYNTH-")) labels1)]
+            (is (< (count ws1) 400)
+                (str "Expected visible widgets to stay bounded (< 400) after scrolling; got: "
+                     (count ws1)))
+            (is (not (contains? labels1 "SYNTH-0"))
+                "Expected opening row SYNTH-0 to be clipped out after scrolling down (IsItemVisible pruning)")
+            (is (seq synths)
+                (str "Expected later SYNTH-* rows visible after wheel scroll; got: " (pr-str synths))))
+
+          ;; Jump directly to next institutional block print (>= 50k) via IncludeItemByIndex + SetScrollHereY
+          (at/next-tape-block! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Focus row #250"]))
+              (str "Expected Next Block jump to focus first synthetic block at row #250; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Focus"]))))
+          (when (= :xvfb (:backend ctx))
+            (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-o5-tape-28k-clipped.png"))))))
         (finally
           (at/stop-studio! ctx))))))
 
