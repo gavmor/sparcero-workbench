@@ -2,7 +2,8 @@
   (:require [sparcero.core.backtest-experiment-test :as bt-test]
             [sparcero.core.model-api-venue-test :as mav-test]
             [sparcero.core.scenarios :as sc]
-            [sparcero.core.transport-sm-test :as sm-test]))
+            [sparcero.core.transport-sm-test :as sm-test]
+            [sparcero.core.ui-surfaces-test :as ui-test]))
 
 (defn -main [& _args]
   (let [passed (atom 0)
@@ -21,6 +22,8 @@
     (bt-test/run-tests check!)
     (println "==> transport-sm / projection tests")
     (sm-test/run-tests check!)
+    (println "==> ui-facade surface & observation-law tests")
+    (ui-test/run-tests check!)
     (println "==> acceptance scenario catalog (kit.scenarios)")
     (doseq [[sname ok?] (sc/run-catalog)]
       (check! (str "scenario: " sname) true ok?))

@@ -1,0 +1,218 @@
+(ns sparcero.core.ui-surfaces
+  "Pure data projections from Studio state onto typed `kit.ui-facade` surfaces.
+   Zero C++ or ImGui imports: every surface and descriptor is constructed only
+   through `kit.ui-facade` smart constructors and verified by host-jank
+   observation-law tests."
+  (:require [clojure.string :as str]
+            [kit.ui-facade :as facade]
+            [sparcero.core.api :as api]
+            [sparcero.core.model :as m]
+            [sparcero.core.transport-sm :as sm]))
+
+(def preset-instruments
+  ["DE0007164600 (SAP)"
+   "NL0010273215 (ASML)"
+   "FR0000120271 (TTE)"
+   "GB0009895292 (AZN)"
+   "US0378331005 (AAPL)"])
+
+(def ccy-options ["EUR" "USD" "GBP" "CHF" "SEK"])
+(def interval-options ["1m" "5m" "15m" "30m" "1h" "1d"])
+(def range-options (vec api/range-preset-order))
+(def strategy-options ["sma-crossover" "ema-crossover" "vwap-reversion" "buy-and-hold" "expr"])
+(def fill-timing-options ["Next Open" "Same Close (Legacy)"])
+
+(defn fill-timing->label [ft]
+  (if (= :same-close ft) "Same Close (Legacy)" "Next Open"))
+
+(defn label->fill-timing [lbl]
+  (if (= "Same Close (Legacy)" lbl) :same-close :next-open))
+
+(defn currency-mode->label [cmode]
+  (if (= :explicit (first cmode))
+    (name (second cmode))
+    "Auto"))
+
+(defn label->currency-mode [lbl]
+  (if (or (str/blank? lbl) (= "Auto" lbl))
+    [:auto-dominant]
+    [:explicit (m/norm-ccy-kw lbl)]))
+
+(defn- clamp-num [v lo hi]
+  (let [d (if (number? v) (double v) (double lo))]
+    (max (double lo) (min (double hi) d))))
+
+(defn- safe-selected [opts cur]
+  (if (some #(= % cur) opts) cur (first opts)))
+
+;; ---------- Navigation Tabs (:mode descriptors, never carry :cmd) ----------
+
+(defn main-nav-tabs
+  "Returns the vector of top-level navigation :mode descriptors."
+  [st]
+  (let [cur (:active-tab st)]
+    [(facade/nav-tab :explorer "Explorer" (= cur :explorer))
+     (facade/nav-tab :charts   "Charts"   (= cur :charts))
+     (facade/nav-tab :backtest "Backtest" (= cur :backtest))]))
+
+;; ---------- Top Bar Surface ----------
+
+(defn top-bar-surface
+  "Structural surface for the top bar. Only one :primary slot (Apply & Fetch
+   when the token box is open)."
+  [st]
+  (let [badge-info (sm/project-connection-badge (:token st) (:tx st))
+        dark?      (boolean (:dark? st))
+        show-tok?  (boolean (:show-token-box? st))
+        primary    (when show-tok?
+                     (facade/primary :top-apply-token "Apply & Fetch" :state-changing
+                                     {:type :studio/apply-token}))
+        controls   (cond-> []
+                     (= :error (:kind badge-info))
+                     (conj (facade/benign :top-net-error (:label badge-info)
+                                          {:type :studio/open-error-modal}))
+
+                     true
+                     (into [(facade/benign :top-refresh "Refresh"
+                                           {:type :studio/refresh-all})
+                            (facade/benign :top-toggle-token
+                                           (if show-tok? "Hide Token" "API Token")
+                                           {:type :studio/toggle-token-box})
+                            (facade/benign :top-toggle-theme
+                                           (if dark? "Light" "Dark")
+                                           {:type :studio/toggle-theme})])
+
+                     show-tok?
+                     (conj (facade/text-input :top-token-input
+                                              "SPARCERO_API_TOKEN (in-memory only)"
+                                              (or (:token st) "")
+                                              {:type :studio/set-token})))]
+    (facade/surface primary controls)))
+
+;; ---------- Persistent Instrument Selector Surface ----------
+
+(defn instrument-bar-surface
+  "Structural surface for the persistent Instrument / Preset / Base CCY bar."
+  [st]
+  (let [preset-cur (safe-selected preset-instruments (:selected-inst st))
+        base-cur   (safe-selected ccy-options (:base-ccy st))]
+    (facade/surface
+     (facade/primary :inst-go "Go" :state-changing {:type :studio/submit-instrument})
+     [(facade/text-input :inst-isin "Instrument" (or (:inst-input st) "")
+                         {:type :studio/edit-instrument})
+      (facade/selection :inst-presets "Presets" preset-instruments preset-cur
+                        {:type :studio/select-preset})
+      (facade/selection :inst-base-ccy "Base CCY" ccy-options base-cur
+                        {:type :studio/select-base-ccy})])))
+
+;; ---------- Charts Toolbar Surface ----------
+
+(defn charts-toolbar-surface
+  "Structural surface for the Charts tab toolbar (Venue, Currency, Interval, Range, Overlays)."
+  [st venues ccys]
+  (let [venues'  (if (seq venues) (vec (distinct venues)) [(:selected-mic st)])
+        ccys'    (if (seq ccys) (vec (distinct ccys)) ["Auto"])
+        mic-cur  (safe-selected venues' (:selected-mic st))
+        ccy-cur  (safe-selected ccys' (currency-mode->label (:currency-mode st)))
+        intv-cur (safe-selected interval-options (:interval st))
+        rng-cur  (safe-selected range-options (:range st))]
+    (facade/surface
+     nil
+     [(facade/selection :charts-venue "Venue" venues' mic-cur
+                        {:type :studio/select-venue})
+      (facade/selection :charts-ccy "Currency" ccys' ccy-cur
+                        {:type :studio/select-currency})
+      (facade/selection :charts-interval "Interval" interval-options intv-cur
+                        {:type :studio/select-interval})
+      (facade/selection :charts-range "Range" range-options rng-cur
+                        {:type :studio/select-range})
+      (facade/toggle :charts-show-candles "Candles" (:show-candles? st)
+                     {:type :studio/toggle :key :show-candles?})
+      (facade/toggle :charts-show-sma "SMA" (:show-sma? st)
+                     {:type :studio/toggle :key :show-sma?})
+      (facade/toggle :charts-show-vwap "VWAP" (:show-vwap? st)
+                     {:type :studio/toggle :key :show-vwap?})
+      (facade/toggle :charts-show-trades "Trade Tape" (:show-trades? st)
+                     {:type :studio/toggle :key :show-trades?})
+      (facade/toggle :charts-log-x "Log-X" (:log-x? st)
+                     {:type :studio/toggle :key :log-x?})])))
+
+;; ---------- Backtest Controls Surface ----------
+
+(defn backtest-controls-surface
+  "Structural surface for the Backtest sidebar controls."
+  [st]
+  (let [rng-cur   (safe-selected range-options (:range st))
+        strat-cur (safe-selected strategy-options (:strategy st))
+        ft-cur    (safe-selected fill-timing-options (fill-timing->label (:fill-timing st)))
+        local?    (= :local (:data-source st))
+        has-bt?   (some? (:bt-result st))
+        save-desc (if has-bt?
+                    (facade/benign :bt-save-edn "Save Result EDN"
+                                   {:type :studio/save-result-edn})
+                    (facade/disabled-action :bt-save-edn "Save Result EDN" :benign
+                                            {:type :studio/save-result-edn}
+                                            "Wait for candle data and backtest KPIs before saving."))
+        controls  (cond->
+                    [(facade/selection :bt-range "Range" range-options rng-cur
+                                       {:type :studio/select-range})
+                     (facade/selection :bt-strategy "Strategy" strategy-options strat-cur
+                                       {:type :studio/select-strategy})
+                     (facade/selection :bt-fill-timing "Fill Timing" fill-timing-options ft-cur
+                                       {:type :studio/select-fill-timing})
+                     (facade/bounded-numeric :bt-fast-win "Fast Win"
+                                             (clamp-num (:fast-win st) 2.0 30.0)
+                                             2.0 30.0 {:type :studio/set-param :key :fast-win})
+                     (facade/bounded-numeric :bt-slow-win "Slow Win"
+                                             (clamp-num (:slow-win st) 5.0 60.0)
+                                             5.0 60.0 {:type :studio/set-param :key :slow-win})
+                     (facade/bounded-numeric :bt-z-band "VWAP Band"
+                                             (clamp-num (:z-band st) 0.001 0.03)
+                                             0.001 0.03 {:type :studio/set-param :key :z-band})
+                     (facade/bounded-numeric :bt-fee-bps "Fee (bps)"
+                                             (clamp-num (:fee-bps st) 0.0 50.0)
+                                             0.0 50.0 {:type :studio/set-param :key :fee-bps})
+                     (facade/bounded-numeric :bt-slippage-bps "Slip (bps)"
+                                             (clamp-num (:slippage-bps st) 0.0 30.0)
+                                             0.0 30.0 {:type :studio/set-param :key :slippage-bps})
+                     (facade/bounded-numeric :bt-capital "Capital"
+                                             (clamp-num (:initial-capital st) 1000.0 100000.0)
+                                             1000.0 100000.0 {:type :studio/set-param :key :initial-capital})
+                     (facade/toggle :bt-fx-hedged "FX Hedged" (:fx-hedged? st)
+                                    {:type :studio/toggle :key :fx-hedged?})
+                     (facade/toggle :bt-show-pipeline "Show Pipeline Graph" (:show-pipeline? st)
+                                    {:type :studio/toggle :key :show-pipeline?})
+                     (facade/text-input :bt-local-path "CSV / JSONL Path"
+                                        (or (:local-file-path st) "")
+                                        {:type :studio/set-local-path})
+                     (facade/state-changing :bt-load-csv "Load CSV"
+                                            {:type :studio/load-local-file})]
+                    local?
+                    (conj (facade/benign :bt-use-live "Use Live Data"
+                                         {:type :studio/use-live-data}))
+                    true
+                    (conj save-desc))]
+    (facade/surface nil controls)))
+
+;; ---------- Error Modal Surface ----------
+
+(defn error-modal-surface
+  "Structural surface for the Network Error Details modal footer."
+  [_st]
+  (facade/surface
+   (facade/primary :err-retry-all "Retry All" :state-changing
+                   {:type :studio/retry-all-errors})
+   [(facade/state-changing :err-dismiss "Dismiss Errors"
+                           {:type :studio/dismiss-errors})
+    (facade/benign :err-close "Close"
+                   {:type :studio/close-error-modal})]))
+
+;; ---------- Lookup helper ----------
+
+(defn control-by-id
+  "Finds a descriptor by :id across a surface's :primary slot and :controls."
+  [surf id]
+  (let [p (:primary surf)]
+    (if (and p (= id (:id p)))
+      p
+      (first (filter #(= id (:id %)) (:controls surf))))))

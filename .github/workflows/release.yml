@@ -54,6 +54,103 @@ jobs:
           head -c 6 target/sparcero-cli.com | grep -q MZqFpD
           head -c 6 target/sparcero-studio.com | grep -q MZqFpD
 
+  studio-acceptance-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SEQUENTIAL: "1"
+      JOBS: "2"
+      JANK_COSMO_OPT: "-Os"
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v4
+        with:
+          path: app
+      - name: Resolve kit version from app.edn
+        id: kit
+        run: |
+          version="$(grep -o ':kit/version "[^"]*"' app/app.edn | head -1 | cut -d'"' -f2)"
+          test -n "$version" || { echo "no :kit/version in app.edn" >&2; exit 1; }
+          echo "ref=v$version" >> "$GITHUB_OUTPUT"
+      - name: Checkout kit
+        uses: actions/checkout@v4
+        with:
+          repository: gavmor/cljn-cosmo
+          ref: ${{ steps.kit.outputs.ref }}
+          path: kit
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libstdc++-14-dev gcc-14 g++-14 libxml2
+      - name: Install mise + kit toolchain
+        uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+          working_directory: kit
+      - name: Restore kit sysroot, vendor, host jank
+        id: sysroot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            kit/.cosmo-sysroot
+            kit/vendor
+            kit/.toolchain/host-jank
+          key: kit-sysroot-${{ hashFiles('kit/mise.toml', 'kit/scripts/fetch-*.sh', 'kit/scripts/build-sysroot.sh', 'kit/scripts/build-net.sh', 'kit/scripts/build-json.sh', 'kit/scripts/build_runtime.py', 'kit/scripts/patch-vendor.py') }}
+      - name: Fetch + sysroot (cache-miss fallback)
+        if: steps.sysroot-cache.outputs.cache-hit != 'true'
+        working-directory: kit
+        run: |
+          mise exec -- ./scripts/fetch-host-jank.sh
+          mise exec -- ./scripts/fetch-vendor.sh
+          mise exec -- ./scripts/fetch-gui.sh
+          mise exec -- ./scripts/fetch-net.sh
+          mise exec -- ./scripts/fetch-json.sh
+          mise exec -- ./scripts/build-sysroot.sh
+          mise exec -- ./scripts/build-net.sh
+          mise exec -- ./scripts/build-json.sh
+      - name: Cache test-driver GUI/bridge objects
+        uses: actions/cache@v4
+        with:
+          path: app/target/obj-sparcero-studio-td
+          key: kit-gui-td-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/scripts/build-gui.sh', 'app/app.edn') }}
+      - name: Build sparcero-studio-td.com (:ui/test-driver)
+        working-directory: kit
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/app/target/tmp"
+          export APP_DIR="$GITHUB_WORKSPACE/app"
+          export SYSROOT="$PWD/.cosmo-sysroot"
+          export JANK_SRC_DIR="$PWD/vendor/clojurenative"
+          export JANK_BIN="$PWD/.toolchain/host-jank/usr/local/bin/jank"
+          export SOURCE_PATHS="src"
+          export TMPDIR="$APP_DIR/target/tmp"
+          find "$APP_DIR/target/obj-sparcero-studio-td" -name '*.o' \
+            ! -name 'gen_*' ! -name 'gui_main_*' ! -name 'plot_bridge_*' ! -name 'kit_test_driver*' \
+            -exec touch {} + 2>/dev/null || true
+          mise exec -- env GEN_DIR="$APP_DIR/target/gen-sparcero-studio-td" \
+            ./scripts/emit-cpp.sh sparcero.studio
+          mise exec -- env \
+            GEN_DIR="$APP_DIR/target/gen-sparcero-studio-td" \
+            BUILD_DIR="$APP_DIR/target/obj-sparcero-studio-td" \
+            OUT_BIN="$APP_DIR/target/sparcero-studio-td.com" \
+            GUI_ENTRY_NS="sparcero.studio" \
+            GUI_ENTRY_LOAD_FN="jank_load_sparcero_studio" \
+            KIT_CAPABILITIES="ui/core,ui/plots,ui/nodes,ui/test-driver,net/http,data/json" \
+            ./scripts/build-gui.sh
+      - name: Run Studio GOOS acceptance tests (null backend)
+        working-directory: app
+        env:
+          JANK_BIN: ${{ github.workspace }}/kit/.toolchain/host-jank/usr/local/bin/jank
+          KIT_DIR: ${{ github.workspace }}/kit
+          SPARCERO_STUDIO_BIN: ./target/sparcero-studio-td.com
+          SPARCERO_AT_BACKEND: null
+        run: |
+          chmod +x target/sparcero-studio-td.com
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/lib" -I "$KIT_DIR/cpp" run-main sparcero.at.walking-skeleton-test
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/lib" -I "$KIT_DIR/cpp" run-main sparcero.at.studio-acceptance-test
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/lib" -I "$KIT_DIR/cpp" run-main sparcero.at.wave1-probe-test
+
   smoke-macos:
     needs: build
     runs-on: macos-latest
@@ -68,6 +165,8 @@ jobs:
           grep -q "70/70 passed" /tmp/sc.out
           sh -c './target/sparcero-cli.com resolve DE0007164600' | grep -q "SAP SE"
           sh -c './target/sparcero-cli.com prices --base EUR' | grep -q "GBX"
+          sh -c './target/sparcero-cli.com prices --isins DE0001102580 --base EUR' | grep -q "SINT"
+          sh -c './target/sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc,o,h,l,c,v,currency,mic"
           sh -c './target/sparcero-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
           KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/sparcero-studio.com | tee /tmp/gui.out
           grep -qE "gui: [0-9]+ frames" /tmp/gui.out
@@ -97,6 +196,11 @@ jobs:
           $px = & .\target\sparcero-cli.com prices --base EUR
           $px
           if (($px -join "`n") -notmatch "GBX") { throw "prices failed" }
+          $bund = & .\target\sparcero-cli.com prices --isins DE0001102580 --base EUR
+          $bund
+          if (($bund -join "`n") -notmatch "SINT") { throw "bund prices failed" }
+          $csv = & .\target\sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv
+          if (($csv | Select-Object -First 1) -notmatch "t_sec,iso_utc,o,h,l,c,v,currency,mic") { throw "export csv failed" }
           $bt = & .\target\sparcero-cli.com backtest --strategy sma --fast 4 --slow 12
           $bt
           if (($bt -join "`n") -notmatch "PASS") { throw "backtest failed" }
@@ -110,7 +214,7 @@ jobs:
           if ((Get-Content gui.out -Raw) -notmatch "gui: [0-9]+ frames") { throw "no frame report" }
 
   release:
-    needs: [smoke-linux, smoke-macos, smoke-windows]
+    needs: [smoke-linux, smoke-macos, smoke-windows, studio-acceptance-linux]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:

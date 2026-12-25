@@ -1,0 +1,92 @@
+(ns sparcero.core.ui-surfaces-test
+  "Observation-law and structural contract tests for sparcero.core.ui-surfaces
+   using kit.ui-facade/check-surface, check-descriptor, and simulate-select."
+  (:require [kit.ui-facade :as facade]
+            [sparcero.core.transport-sm :as sm]
+            [sparcero.core.ui-surfaces :as surf]))
+
+(def base-state
+  {:active-tab       :explorer
+   :dark?            false
+   :token            ""
+   :show-token-box?  false
+   :selected-inst    "DE0007164600 (SAP)"
+   :inst-input       "DE0007164600 (SAP)"
+   :selected-mic     "XETR"
+   :currency-mode    [:auto-dominant]
+   :base-ccy         "EUR"
+   :interval         "5m"
+   :range            "1d"
+   :show-candles?    true
+   :show-sma?        true
+   :show-vwap?       true
+   :show-trades?     true
+   :log-x?           false
+   :strategy         "sma-crossover"
+   :fill-timing      :next-open
+   :data-source      :live
+   :local-file-path  ""
+   :fast-win         6.0
+   :slow-win         18.0
+   :z-band           0.006
+   :fee-bps          5.0
+   :slippage-bps     2.0
+   :initial-capital  10000.0
+   :fx-hedged?       false
+   :show-pipeline?   false
+   :bt-result        {:kpis {:trade-count 1}}
+   :tx               (sm/initial-state)})
+
+(defn run-tests [check!]
+  ;; 1. Navigation tabs obey :mode invariants (never carry :cmd)
+  (let [tabs (surf/main-nav-tabs base-state)]
+    (check! "main-nav-tabs count = 3" 3 (count tabs))
+    (check! "main-nav-tabs valid descriptors" [] (facade/check-surface tabs))
+    (check! "tabs simulate to nil (never domain cmd)"
+            [nil nil nil]
+            (mapv #(facade/simulate-select % true) tabs)))
+
+  ;; 2. Every surface passes facade/check-surface across representative states
+  (let [error-tx (assoc-in (sm/initial-state) [:slots :candles]
+                           {:status :error :error "HTTP 500" :mode :live})
+        states   [["default" base-state]
+                  ["token-open+error" (assoc base-state :token "tok" :show-token-box? true :tx error-tx :dark? true)]
+                  ["local-csv+no-bt" (assoc base-state :data-source :local :bt-result nil
+                                            :selected-inst "DE0001102580" :fill-timing :same-close
+                                            :currency-mode [:explicit :EUR])]]]
+    (doseq [[label st] states]
+      (check! (str "top-bar-surface valid (" label ")")
+              [] (facade/check-surface (surf/top-bar-surface st)))
+      (check! (str "instrument-bar-surface valid (" label ")")
+              [] (facade/check-surface (surf/instrument-bar-surface st)))
+      (check! (str "charts-toolbar-surface valid (" label ")")
+              [] (facade/check-surface (surf/charts-toolbar-surface st ["XETR" "XPAR"] ["Auto" "EUR" "GBP"])))
+      (check! (str "backtest-controls-surface valid (" label ")")
+              [] (facade/check-surface (surf/backtest-controls-surface st)))
+      (check! (str "error-modal-surface valid (" label ")")
+              [] (facade/check-surface (surf/error-modal-surface st)))))
+
+  ;; 3. Observation laws via simulate-select
+  (let [bt-no-res (surf/backtest-controls-surface (assoc base-state :bt-result nil))
+        save-dis  (surf/control-by-id bt-no-res :bt-save-edn)
+        fast-desc (surf/control-by-id bt-no-res :bt-fast-win)
+        ft-desc   (surf/control-by-id bt-no-res :bt-fill-timing)]
+    (check! "disabled Save Result EDN carries :disabled-reason"
+            true (string? (:disabled-reason save-dis)))
+    (check! "disabled Save Result EDN simulates to nil"
+            nil (facade/simulate-select save-dis nil))
+    (check! "bounded-numeric clamps out-of-range Ctrl+Click value"
+            {:cmd {:type :studio/set-param :key :fast-win} :value 30.0}
+            (facade/simulate-select fast-desc 999.0))
+    (check! "selection rejects option outside closed options"
+            nil (facade/simulate-select ft-desc "Invented Timing"))
+    (check! "selection emits cmd on valid new option"
+            {:type :studio/select-fill-timing}
+            (facade/simulate-select ft-desc "Same Close (Legacy)")))
+
+  ;; 4. ImGui label binding preserves visible label + unique ##id
+  (let [inst-surf (surf/instrument-bar-surface base-state)
+        go-desc   (surf/control-by-id inst-surf :inst-go)
+        isin-desc (surf/control-by-id inst-surf :inst-isin)]
+    (check! "Go button binds ##inst-go" "Go##inst-go" (facade/imgui-label go-desc))
+    (check! "Instrument input binds ##inst-isin" "Instrument##inst-isin" (facade/imgui-label isin-desc))))

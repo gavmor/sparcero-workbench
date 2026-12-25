@@ -9,8 +9,10 @@
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]
+            [sparcero.core.ui-surfaces :as surf]
             [sparcero.core.venue :as venue]
             [sparcero.shell.cache :as cache]
+            [sparcero.shell.components :as ui]
             [sparcero.shell.transport :as tx])
   (:refer-global :rename {ui.set_palette            set-palette!
                           ui.viewport_width         viewport-w
@@ -22,10 +24,6 @@
                           ui.begin_child_plain      begin-child-plain
                           ui.begin_child_bordered   begin-child-bordered
                           ui.end_child              end-child
-                          ui.begin_tab_bar          begin-tab-bar
-                          ui.end_tab_bar            end-tab-bar
-                          ui.begin_tab_item         begin-tab-item
-                          ui.end_tab_item           end-tab-item
                           ui.begin_table_ex         begin-table-ex
                           ui.begin_table_plain      begin-table-plain
                           ui.table_setup_column     table-setup-col
@@ -45,16 +43,8 @@
                           ui.begin_popup_modal      begin-popup-modal
                           ui.end_popup              end-popup
                           ui.close_current_popup    close-current-popup!
-                          ui.button                 button
-                          ui.button_width           button-width
-                          ui.button_colored         button-colored
-                          ui.checkbox               checkbox
-                          ui.slider_double          slider-double
-                          ui.input_text             input-text
-                          ui.combo_search           combo-search
                           ui.same_line              same-line
                           ui.same_line_at           same-line-at
-                          ui.set_next_item_width    set-next-item-width
                           ui.separator              separator
                           ui.separator_text         separator-text
                           ui.dummy                  dummy
@@ -81,7 +71,9 @@
                           ui.node_title_color_pop   node-title-color-pop}))
 
 ;; Sparcero Market Data Workbench — ImGui + ImPlot + toggleable imnodes Studio.
-;; Wave 1 architectural invariants:
+;; Architectural invariants:
+;; - All tabs and interactive controls project through `sparcero.core.ui-surfaces`
+;;   (`kit.ui-facade` smart constructors) and render via `sparcero.shell.components`.
 ;; - Non-blocking per-frame net polling via transport/tick! (never blocks 60fps).
 ;; - Reactive `add-watch` observer uploads ImPlot buffers ONLY when data/params change.
 ;; - Shared `api/range-presets` drives the multi-day MiFID II range picker (1d..all).
@@ -92,25 +84,7 @@
 
 (def cache-dir "data/cache")
 
-(def preset-instruments
-  ["DE0007164600 (SAP)"
-   "NL0010273215 (ASML)"
-   "FR0000120271 (TTE)"
-   "GB0009895292 (AZN)"
-   "US0378331005 (AAPL)"])
-
-(def instrument-options (str/join "," preset-instruments))
-(def ccy-options "EUR,USD,GBP,CHF,SEK")
-(def interval-options "1m,5m,15m,30m,1h,1d")
-(def range-options (str/join "," api/range-preset-order))
-(def strategy-options "sma-crossover,ema-crossover,vwap-reversion,buy-and-hold,expr")
-(def fill-timing-options "Next Open,Same Close (Legacy)")
-
-(defn- fill-timing->label [ft]
-  (if (= :same-close ft) "Same Close (Legacy)" "Next Open"))
-
-(defn- label->fill-timing [lbl]
-  (if (= "Same Close (Legacy)" lbl) :same-close :next-open))
+(def preset-instruments surf/preset-instruments)
 
 (defn- valid-currency-mode? [cm]
   (and (vector? cm)
@@ -491,7 +465,8 @@
           files    (cache/list-edn-files "results")]
       (apply-theme! dark?)
       (install-plot-watch!)
-      (diag/watch-state! app-state
+      (diag/ensure-init! "SPARCERO_DEBUG"
+                         app-state
                          (fn [s]
                            {:tab    (:active-tab s)
                             :inst   (:selected-inst s)
@@ -594,29 +569,27 @@
             (submit-instrument-selection! inp')))))))
 
 (defn- render-instrument-selector! [st]
-  (set-next-item-width 190.0)
-  (let [inp' (input-text "Instrument" (:inst-input st))]
-    (when (not= inp' (:inst-buf-last st))
-      (swap! app-state assoc :inst-buf-last inp')
-      (handle-instrument-input-change! st inp')))
-  (same-line)
-  (when (button "Go")
-    (submit-instrument-selection! (:inst-input @app-state)))
-  (same-line)
-  (set-next-item-width 165.0)
-  (let [preset-cur (if (some #(= % (:selected-inst st)) preset-instruments)
-                     (:selected-inst st)
-                     (first preset-instruments))
-        pick'      (combo-search "Presets" preset-cur instrument-options)]
-    (when (not= pick' preset-cur)
-      (submit-instrument-selection! pick')))
-  (same-line)
-  (set-next-item-width 86.0)
-  (let [ccy' (combo-search "Base CCY" (:base-ccy st) ccy-options)]
-    (when (not= ccy' (:base-ccy st))
-      (swap! app-state assoc :base-ccy ccy')))
-  (when-let [err (:inst-input-err st)]
-    (text-colored 0.80 0.25 0.18 (str "Invalid ISIN: " err))))
+  (let [s (surf/instrument-bar-surface st)]
+    (when-let [{:keys [value deactivated?]}
+               (ui/render-text-input! (surf/control-by-id s :inst-isin) {:width 190.0})]
+      (when (not= value (:inst-buf-last st))
+        (swap! app-state assoc :inst-buf-last value)
+        (handle-instrument-input-change! st value))
+      (when (and deactivated? (not= value (:selected-inst @app-state)))
+        (submit-instrument-selection! value)))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id s :inst-go))
+      (submit-instrument-selection! (:inst-input @app-state)))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :inst-presets) {:width 165.0})]
+      (submit-instrument-selection! value))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :inst-base-ccy) {:width 86.0})]
+      (swap! app-state assoc :base-ccy value))
+    (when-let [err (:inst-input-err st)]
+      (text-colored 0.80 0.25 0.18 (str "Invalid ISIN: " err)))))
 
 (defn- format-ingest-error-lines [err-map]
   (let [row-errs (:errors err-map)]
@@ -661,7 +634,8 @@
 
 (defn- render-error-modal! [st]
   (when (begin-popup-modal error-modal-title)
-    (let [errs (sm/project-error-entries (:tx st))]
+    (let [errs (sm/project-error-entries (:tx st))
+          ms   (surf/error-modal-surface st)]
       (if (empty? errs)
         (text "No active network errors.")
         (do
@@ -691,26 +665,27 @@
               (finally (end-child))))))
       (dummy 1.0 4.0)
       (text-colored 0.45 0.48 0.52
-                    "Tip: launch with KIT_DEBUG=1 for startup milestones, state notices, and UI breadcrumbs.")
+                    "Tip: launch with KIT_DEBUG=1 or SPARCERO_DEBUG=1 for milestones, state notices, and UI breadcrumbs.")
       (separator)
-      (when (button-colored "Retry All" 110.0 0.16 0.48 0.74)
+      (when (ui/render-action! (surf/control-by-id ms :err-retry-all) {:width 110.0})
         (dispatch-all-data!)
         (close-current-popup!))
       (same-line)
-      (when (button-width "Dismiss Errors" 130.0)
+      (when (ui/render-action! (surf/control-by-id ms :err-dismiss) {:width 130.0})
         (let [tx-atm (atom (:tx st))]
           (tx/clear-errors! tx-atm cache-dir)
           (swap! app-state assoc :tx @tx-atm))
         (close-current-popup!))
       (same-line)
-      (when (button-width "Close" 90.0)
+      (when (ui/render-action! (surf/control-by-id ms :err-close) {:width 90.0})
         (close-current-popup!)))
     (end-popup)))
 
 (defn- render-top-bar! [st]
   (let [badge-info (sm/project-connection-badge (:token st) (:tx st))
         tel        (get-in st [:tx :telemetry])
-        dark?      (:dark? st)]
+        dark?      (:dark? st)
+        ts         (surf/top-bar-surface st)]
     (push-font-bold)
     (text "SPARCERO WORKBENCH")
     (pop-font)
@@ -720,7 +695,8 @@
     (cond
       (= :error (:kind badge-info))
       (do
-        (when (button-colored (:label badge-info) 0.0 0.80 0.25 0.18)
+        (when (ui/render-action! (surf/control-by-id ts :top-net-error)
+                                 {:width 0.0 :color [0.80 0.25 0.18]})
           (open-popup! error-modal-title))
         (when-let [tip (sm/project-error-tooltip (:tx st))]
           (tooltip tip)))
@@ -746,23 +722,23 @@
     (same-line)
     (dummy 12.0 1.0)
     (same-line)
-    (when (button "Refresh")
+    (when (ui/render-action! (surf/control-by-id ts :top-refresh))
       (dispatch-all-data!))
     (same-line)
-    (when (button (if (:show-token-box? st) "Hide Token" "API Token"))
+    (when (ui/render-action! (surf/control-by-id ts :top-toggle-token))
       (swap! app-state update :show-token-box? not))
     (same-line)
-    (when (button (if dark? "Light" "Dark"))
+    (when (ui/render-action! (surf/control-by-id ts :top-toggle-theme))
       (let [next-dark (not dark?)]
         (apply-theme! next-dark)
         (swap! app-state assoc :dark? next-dark)))
     (when (:show-token-box? st)
-      (set-next-item-width 320.0)
-      (let [tok' (input-text "SPARCERO_API_TOKEN (in-memory only)" (:token st))]
-        (when (not= tok' (:token st))
-          (swap! app-state assoc :token tok')))
+      (when-let [{:keys [value]}
+                 (ui/render-text-input! (surf/control-by-id ts :top-token-input) {:width 320.0})]
+        (when (not= value (:token st))
+          (swap! app-state assoc :token value)))
       (same-line)
-      (when (button "Apply & Fetch")
+      (when (ui/render-action! (surf/control-by-id ts :top-apply-token))
         (dispatch-all-data!)))
     (separator)))
 
@@ -938,16 +914,6 @@
         extras  (if (seq seen) seen ["EUR" "GBP" "USD"])]
     (vec (distinct (cons "Auto" extras)))))
 
-(defn- currency-mode->label [cmode]
-  (if (= :explicit (first cmode))
-    (name (second cmode))
-    "Auto"))
-
-(defn- label->currency-mode [lbl]
-  (if (or (str/blank? lbl) (= "Auto" lbl))
-    [:auto-dominant]
-    [:explicit (m/norm-ccy-kw lbl)]))
-
 (defn- render-charts-tab! [st]
   (let [cs       (current-candle-series st)
         candles  (if cs (m/series-candles cs) [])
@@ -955,50 +921,35 @@
         vwap-res (venue/compute-vwap trades)
         venues   (available-venue-mics st)
         ccys     (available-candle-currencies st cs)
-        cur-ccy  (currency-mode->label (:currency-mode st))
+        s        (surf/charts-toolbar-surface st venues ccys)
         act-ccy  (or (some-> cs m/series-meta :selected-currency name)
                      (some-> (first candles) :currency name)
                      "-")]
 
     ;; Chart toolbar (Venue + Currency + Interval + Range Preset + Overlays)
-    (set-next-item-width 74.0)
-    (let [mic' (combo-search "Venue" (:selected-mic st) (str/join "," venues))]
-      (when (not= mic' (:selected-mic st))
-        (swap! app-state assoc :selected-mic mic' :currency-mode [:auto-dominant])
-        (dispatch-candles-only!)))
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :charts-venue) {:width 74.0})]
+      (swap! app-state assoc :selected-mic value :currency-mode [:auto-dominant])
+      (dispatch-candles-only!))
     (same-line)
-    (set-next-item-width 74.0)
-    (let [ccy' (combo-search "Currency" cur-ccy (str/join "," ccys))]
-      (when (not= ccy' cur-ccy)
-        (swap! app-state assoc :currency-mode (label->currency-mode ccy'))
-        (dispatch-candles-only!)))
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :charts-ccy) {:width 74.0})]
+      (swap! app-state assoc :currency-mode (surf/label->currency-mode value))
+      (dispatch-candles-only!))
     (same-line)
-    (set-next-item-width 68.0)
-    (let [intv' (combo-search "Interval" (:interval st) interval-options)]
-      (when (not= intv' (:interval st))
-        (swap! app-state assoc :interval intv')
-        (dispatch-candles-only!)))
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :charts-interval) {:width 68.0})]
+      (swap! app-state assoc :interval value)
+      (dispatch-candles-only!))
     (same-line)
-    (set-next-item-width 68.0)
-    (let [rng' (combo-search "Range" (:range st) range-options)]
-      (when (not= rng' (:range st))
-        (swap! app-state assoc :range rng')
-        (dispatch-candles-only!)))
-    (same-line)
-    (let [c? (checkbox "Candles" (:show-candles? st))]
-      (when (not= c? (:show-candles? st)) (swap! app-state assoc :show-candles? c?)))
-    (same-line)
-    (let [s? (checkbox "SMA" (:show-sma? st))]
-      (when (not= s? (:show-sma? st)) (swap! app-state assoc :show-sma? s?)))
-    (same-line)
-    (let [v? (checkbox "VWAP" (:show-vwap? st))]
-      (when (not= v? (:show-vwap? st)) (swap! app-state assoc :show-vwap? v?)))
-    (same-line)
-    (let [t? (checkbox "Trade Tape" (:show-trades? st))]
-      (when (not= t? (:show-trades? st)) (swap! app-state assoc :show-trades? t?)))
-    (same-line)
-    (let [l? (checkbox "Log-X" (:log-x? st))]
-      (when (not= l? (:log-x? st)) (swap! app-state assoc :log-x? l?)))
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id s :charts-range) {:width 68.0})]
+      (swap! app-state assoc :range value)
+      (dispatch-candles-only!))
+    (doseq [tid [:charts-show-candles :charts-show-sma :charts-show-vwap :charts-show-trades :charts-log-x]]
+      (same-line)
+      (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id s tid))]
+        (swap! app-state assoc (:key cmd) value)))
 
     (text-colored 0.45 0.48 0.52
                   (str "Venue: " (:selected-mic st)
@@ -1103,57 +1054,45 @@
   (ensure-backtest!)
   (let [st     @app-state
         bt-res (:bt-result st)
+        bs     (surf/backtest-controls-surface st)
         avail-h (max 300.0 (- (content-avail-y) 8.0))
         left-w  270.0]
 
     (try
       (begin-child-bordered "bt-controls" left-w avail-h true)
       (separator-text "Data & Execution")
-      (set-next-item-width 155.0)
-      (let [rng' (combo-search "Range" (:range st) range-options)]
-        (when (not= rng' (:range st))
-          (swap! app-state assoc :range rng')
-          (dispatch-candles-only!)))
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-range) {:width 155.0})]
+        (swap! app-state assoc :range value)
+        (dispatch-candles-only!))
 
-      (set-next-item-width 155.0)
-      (let [s' (combo-search "Strategy" (:strategy st) strategy-options)]
-        (when (not= s' (:strategy st)) (swap! app-state assoc :strategy s')))
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-strategy) {:width 155.0})]
+        (swap! app-state assoc :strategy value))
 
-      (set-next-item-width 155.0)
-      (let [ft-cur (fill-timing->label (:fill-timing st))
-            ft'    (combo-search "Fill Timing" ft-cur fill-timing-options)]
-        (when (not= ft' ft-cur)
-          (swap! app-state assoc :fill-timing (label->fill-timing ft'))))
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-fill-timing) {:width 155.0})]
+        (swap! app-state assoc :fill-timing (surf/label->fill-timing value)))
 
       (separator-text "Parameters")
-      (let [fw (slider-double "Fast Win" (:fast-win st) 2.0 30.0)
-            sw (slider-double "Slow Win" (:slow-win st) 5.0 60.0)
-            zb (slider-double "VWAP Band" (:z-band st) 0.001 0.03)
-            fb (slider-double "Fee (bps)" (:fee-bps st) 0.0 50.0)
-            sb (slider-double "Slip (bps)" (:slippage-bps st) 0.0 30.0)
-            cp (slider-double "Capital" (:initial-capital st) 1000.0 100000.0)
-            hd (checkbox "FX Hedged" (:fx-hedged? st))
-            pg (checkbox "Show Pipeline Graph" (:show-pipeline? st))]
-        (when (or (not= fw (:fast-win st)) (not= sw (:slow-win st))
-                  (not= zb (:z-band st)) (not= fb (:fee-bps st))
-                  (not= sb (:slippage-bps st)) (not= cp (:initial-capital st))
-                  (not= hd (:fx-hedged? st)) (not= pg (:show-pipeline? st)))
-          (swap! app-state assoc
-                 :fast-win fw :slow-win sw :z-band zb
-                 :fee-bps fb :slippage-bps sb :initial-capital cp
-                 :fx-hedged? hd :show-pipeline? pg)))
+      (doseq [pid [:bt-fast-win :bt-slow-win :bt-z-band :bt-fee-bps :bt-slippage-bps :bt-capital]]
+        (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs pid))]
+          (swap! app-state assoc (:key cmd) value)))
+      (doseq [tid [:bt-fx-hedged :bt-show-pipeline]]
+        (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id bs tid))]
+          (swap! app-state assoc (:key cmd) value)))
 
       (separator-text "Local Data (CSV/JSONL)")
       (when (= :local (:data-source st))
         (badge 0.16 0.56 0.32 "LOCAL CSV/JSONL"))
-      (set-next-item-width 135.0)
-      (let [p' (input-text "CSV / JSONL Path" (:local-file-path st))]
-        (when (not= p' (:local-file-path st))
-          (swap! app-state assoc :local-file-path p' :local-file-errors nil)))
-      (when (button-width "Load CSV" -1.0)
+      (when-let [{:keys [value]}
+                 (ui/render-text-input! (surf/control-by-id bs :bt-local-path) {:width 135.0})]
+        (when (not= value (:local-file-path st))
+          (swap! app-state assoc :local-file-path value :local-file-errors nil)))
+      (when (ui/render-action! (surf/control-by-id bs :bt-load-csv) {:width -1.0})
         (load-local-file! (:local-file-path @app-state)))
       (when (= :local (:data-source st))
-        (when (button-width "Use Live Data" -1.0)
+        (when (ui/render-action! (surf/control-by-id bs :bt-use-live) {:width -1.0})
           (swap! app-state assoc
                  :data-source :live
                  :local-file-errors nil
@@ -1164,7 +1103,7 @@
           (text-wrapped 0.80 0.25 0.18 line-msg)))
 
       (separator-text "Artifacts (.edn)")
-      (when (button-width "Save Result EDN" -1.0)
+      (when (ui/render-action! (surf/control-by-id bs :bt-save-edn) {:width -1.0})
         (when bt-res
           (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
             (cache/write-edn-file! path
@@ -1242,24 +1181,12 @@
     (when (begin-root "Sparcero Market Data Workbench")
       (render-top-bar! st)
       (render-instrument-selector! st)
-      (when (begin-tab-bar "main-tabs")
-        (let [cur  (:active-tab st)
-              sync (:sync-tab st)]
-          (when (begin-tab-item "Explorer" (= sync :explorer))
-            (when (and (nil? sync) (not= cur :explorer))
-              (swap! app-state assoc :active-tab :explorer))
-            (end-tab-item))
-          (when (begin-tab-item "Charts" (= sync :charts))
-            (when (and (nil? sync) (not= cur :charts))
-              (swap! app-state assoc :active-tab :charts))
-            (end-tab-item))
-          (when (begin-tab-item "Backtest" (= sync :backtest))
-            (when (and (nil? sync) (not= cur :backtest))
-              (swap! app-state assoc :active-tab :backtest))
-            (end-tab-item))
-          (when sync
-            (swap! app-state assoc :sync-tab nil)))
-        (end-tab-bar))
+      (let [sync (:sync-tab st)
+            next-tab (ui/nav-tab-bar! "main-tabs" (surf/main-nav-tabs st) sync)]
+        (when next-tab
+          (swap! app-state assoc :active-tab next-tab))
+        (when sync
+          (swap! app-state assoc :sync-tab nil)))
       (let [st' @app-state]
         (case (:active-tab st')
           :explorer (render-explorer-tab! st')
