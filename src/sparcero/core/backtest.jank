@@ -165,7 +165,7 @@
               (if (or (<= ratio 0.60) (>= ratio 1.67))
                 (let [dt (m/epoch-sec->iso-date (:t-sec curr))
                       w  (r/warn :suspected-unadjusted-split
-                                 (format "WARNING: suspected unadjusted split (heuristic; could also be a sharp gap/crash) on {} (prev close {:.2f} -> open {:.2f}, ratio {:.3f}). Use --csv / --jsonl for split-adjusted data."
+                                 (format "WARNING: suspected unadjusted split (heuristic; could also be a sharp gap/crash) on {} (prev close {:.2f} -> open {:.2f}, ratio {:.3f}). Use --csv/--jsonl (CLI) or Local Data (Studio Backtest) for split-adjusted data."
                                          dt prevc open ratio)
                                  {:t-sec      (:t-sec curr)
                                   :date       dt

@@ -21,7 +21,7 @@
 (defmulti step-transport (fn [_state [event-type _]] event-type))
 
 (defmethod step-transport :dispatch
-  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? max-jsonl-lines cached token now-sec timeout-ms]
+  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? max-jsonl-lines cached token now-sec timeout-ms optional-404?]
              :or   {timeout-ms 15000}}]]
   (let [[cancel-fx s1] (cancel-slot-effects state slot)]
     (if (or (nil? token) (str/blank? token))
@@ -41,6 +41,7 @@
                                         :decoder-fn      decoder-fn
                                         :jsonl?          (boolean jsonl?)
                                         :max-jsonl-lines max-jsonl-lines
+                                        :optional-404?   (boolean optional-404?)
                                         :cached          cached
                                         :started-at      now-sec})
              (assoc-in [:telemetry :mode] :live))
@@ -109,13 +110,23 @@
       (let [s1 (update state :in-flight dissoc slot)]
         (case outcome
           :complete
-          (if (= status 304)
+          (cond
+            (= status 304)
             [(-> s1
                  (update-in [:telemetry :hits-304] (fnil inc 0))
                  (assoc-in [:slots slot] {:status :ready
                                           :data   (get-in entry [:cached :data])
                                           :mode   :cached}))
              []]
+
+            (and (= status 404) (:optional-404? entry))
+            [(-> s1
+                 (assoc-in [:slots slot] {:status :not-found
+                                          :data   nil
+                                          :mode   :live}))
+             []]
+
+            :else
             (let [res (api/decode-status {:status status :headers headers}
                                          parsed-body
                                          now-sec

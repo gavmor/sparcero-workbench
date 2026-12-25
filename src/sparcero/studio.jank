@@ -4,6 +4,7 @@
             [kit.diag :as diag]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
+            [sparcero.core.ingest :as ingest]
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
@@ -128,6 +129,7 @@
    ;; Unified instrument selector (preset or arbitrary ISIN)
    :selected-inst    "DE0007164600 (SAP)"
    :inst-input       "DE0007164600 (SAP)"
+   :inst-buf-last    "DE0007164600 (SAP)"
    :inst-input-err   nil
    :selected-mic     "XETR"
    :currency-mode    [:auto-dominant] ;; [:auto-dominant] | [:explicit <ccy-kw>]
@@ -144,6 +146,10 @@
    ;; Backtest params
    :strategy         "sma-crossover"
    :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
+   :data-source      :live      ;; :live | :local
+   :local-file-path  ""
+   :local-candle-series nil
+   :local-file-errors nil
    :fast-win         6.0
    :slow-win         18.0
    :z-band           0.006
@@ -165,6 +171,7 @@
   "Atom :validator enforcing structural Studio invariants before any swap! commits."
   [st]
   (let [candles-data (get-in st [:tx :slots :candles :data])
+        local-cs     (:local-candle-series st)
         inst-data    (get-in st [:tx :slots :resolve-isin :data])]
     (boolean
      (and (map? st)
@@ -172,6 +179,7 @@
           (contains? api/range-presets (:range st))
           (valid-currency-mode? (:currency-mode st))
           (contains? #{:next-open :same-close} (:fill-timing st))
+          (contains? #{:live :local} (:data-source st))
           (m/finite-num? (:initial-capital st))
           (pos? (double (:initial-capital st)))
           (m/finite-num? (:fee-bps st))
@@ -179,6 +187,7 @@
           (m/finite-num? (:slippage-bps st))
           (>= (double (:slippage-bps st)) 0.0)
           (or (nil? candles-data) (m/candle-series? candles-data))
+          (or (nil? local-cs) (m/candle-series? local-cs))
           (or (nil? inst-data) (m/instrument? inst-data))))))
 
 (def app-state (atom initial-studio-state :validator valid-studio-state?))
@@ -206,8 +215,10 @@
   (venue/build-fx-index (or (get-in st [:tx :slots :fx :data :valid]) [])))
 
 (defn- current-candle-series [st]
-  (let [d (get-in st [:tx :slots :candles :data])]
-    (when (m/candle-series? d) d)))
+  (if (and (= :local (:data-source st)) (m/candle-series? (:local-candle-series st)))
+    (:local-candle-series st)
+    (let [d (get-in st [:tx :slots :candles :data])]
+      (when (m/candle-series? d) d))))
 
 (defn- current-candles [st]
   (if-let [cs (current-candle-series st)]
@@ -223,8 +234,9 @@
   (let [cur-isin   (selected-isin st)
         insts      (sample/load-sample-instruments)
         sample-hit (first (filter #(= cur-isin (m/instrument-isin %)) insts))
-        slot-inst  (get-in st [:tx :slots :resolve-isin :data])
-        slot-err   (get-in st [:tx :slots :resolve-isin :error])
+        slot-info  (get-in st [:tx :slots :resolve-isin])
+        slot-inst  (:data slot-info)
+        not-found? (or (some? (:error slot-info)) (= :not-found (:status slot-info)))
         mq         (filter #(= cur-isin (:isin %))
                            (or (get-in st [:tx :slots :mifid-quotes :data :valid]) []))
         mq-venues  (vec (distinct (map :mic mq)))]
@@ -232,7 +244,7 @@
       (and (m/instrument? slot-inst) (= cur-isin (m/instrument-isin slot-inst)))
       {:instrument slot-inst :warnings []}
 
-      (and slot-err (seq mq-venues))
+      (and not-found? (seq mq-venues))
       (r/reither (constantly {:instrument (or sample-hit (first insts)) :warnings []})
                  identity
                  (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
@@ -370,15 +382,15 @@
                    :token      token
                    :cache-dir  cache-dir})
     (tx/dispatch! tx-atm
-                  {:slot       :resolve-isin
-                   :req        (api/req-isin-resolve {:isin isin :token token})
-                   :decoder-fn api/decode-isin-resolve
-                   :sample-fn  (fn []
-                                 (let [insts (sample/load-sample-instruments)]
-                                   (or (first (filter #(= isin (m/instrument-isin %)) insts))
-                                       (first insts))))
-                   :token      token
-                   :cache-dir  cache-dir})
+                  {:slot          :resolve-isin
+                   :req           (api/req-isin-resolve {:isin isin :token token})
+                   :decoder-fn    api/decode-isin-resolve
+                   :optional-404? true
+                   :sample-fn     (fn []
+                                    (let [insts (sample/load-sample-instruments)]
+                                      (first (filter #(= isin (m/instrument-isin %)) insts))))
+                   :token         token
+                   :cache-dir     cache-dir})
     (tx/dispatch! tx-atm
                   {:slot       :iex-quotes
                    :req        (api/req-iex-midquote {:tickers ["AAPL" "MSFT" "NVDA" "META"] :token token})
@@ -497,6 +509,7 @@
              :sync-tab tab-kw
              :selected-inst inst-str
              :inst-input inst-str
+             :inst-buf-last inst-str
              :selected-mic mic-str
              :show-pipeline? pipe?
              :token env-tok
@@ -564,27 +577,79 @@
                :inst-input-err nil
                :selected-mic   def-mic
                :currency-mode  [:auto-dominant]
+               :data-source    :live
                :auto-mic-for   (when-not known? code))
         (dispatch-all-data!)))))
 
+(defn- handle-instrument-input-change! [st inp']
+  (let [trimmed (str/trim (or inp' ""))
+        cand    (or (first (str/split trimmed #" ")) trimmed)]
+    (swap! app-state assoc :inst-input inp' :inst-input-err nil)
+    ;; Auto-validate/submit once a full 12-char ISO-6166 ISIN token is entered
+    (when (= 12 (count cand))
+      (let [isin-r (m/->isin cand)]
+        (if (r/err? isin-r)
+          (swap! app-state assoc :inst-input-err (get-in isin-r [1 :msg]))
+          (when (not= (m/isin-str (second isin-r)) (selected-isin st))
+            (submit-instrument-selection! inp')))))))
+
 (defn- render-instrument-selector! [st]
-  (set-next-item-width 210.0)
-  (let [inp' (input-text "##inst-isin" (:inst-input st))]
-    (when (not= inp' (:inst-input st))
-      (swap! app-state assoc :inst-input inp' :inst-input-err nil)))
+  (set-next-item-width 190.0)
+  (let [inp' (input-text "Instrument" (:inst-input st))]
+    (when (not= inp' (:inst-buf-last st))
+      (swap! app-state assoc :inst-buf-last inp')
+      (handle-instrument-input-change! st inp')))
   (same-line)
   (when (button "Go")
     (submit-instrument-selection! (:inst-input @app-state)))
   (same-line)
-  (set-next-item-width 155.0)
+  (set-next-item-width 165.0)
   (let [preset-cur (if (some #(= % (:selected-inst st)) preset-instruments)
                      (:selected-inst st)
                      (first preset-instruments))
         pick'      (combo-search "Presets" preset-cur instrument-options)]
     (when (not= pick' preset-cur)
       (submit-instrument-selection! pick')))
+  (same-line)
+  (set-next-item-width 86.0)
+  (let [ccy' (combo-search "Base CCY" (:base-ccy st) ccy-options)]
+    (when (not= ccy' (:base-ccy st))
+      (swap! app-state assoc :base-ccy ccy')))
   (when-let [err (:inst-input-err st)]
-    (text-colored 0.80 0.25 0.18 (str "ISIN error: " err))))
+    (text-colored 0.80 0.25 0.18 (str "Invalid ISIN: " err))))
+
+(defn- format-ingest-error-lines [err-map]
+  (let [row-errs (:errors err-map)]
+    (if (seq row-errs)
+      (mapv (fn [{:keys [line code msg]}]
+              (str (when line (str "Line " line " "))
+                   "[" (name (or code :error)) "]: " msg))
+            row-errs)
+      [(str "[" (name (or (:code err-map) :error)) "]: " (:msg err-map))])))
+
+(defn- load-local-file! [path]
+  (let [p (str/trim (or path ""))]
+    (if (str/blank? p)
+      (swap! app-state assoc :local-file-errors ["Enter a local .csv or .jsonl file path."])
+      (let [st     @app-state
+            opts   {:default-ccy (keyword (:base-ccy st)) :default-mic :LOCAL}
+            txt-r  (cache/read-text-file p)
+            parsed (r/rbind txt-r
+                            (fn [text]
+                              (if (or (str/ends-with? (str/lower-case p) ".jsonl")
+                                      (str/ends-with? (str/lower-case p) ".ndjson"))
+                                (ingest/parse-jsonl-candles text opts)
+                                (ingest/parse-csv-candles text opts))))]
+        (if (r/ok? parsed)
+          (let [cs (second parsed)]
+            (swap! app-state assoc
+                   :local-candle-series cs
+                   :data-source         :local
+                   :local-file-errors   nil
+                   :bt-cache-key        nil
+                   :status-msg          (str "Loaded " (count (m/series-candles cs)) " local bars from " p)))
+          (swap! app-state assoc
+                 :local-file-errors (format-ingest-error-lines (second parsed))))))))
 
 ;; ---------- Top Status Bar & Expandable Error Modal ----------
 
@@ -720,19 +785,12 @@
         cmp       (venue/compare-venues fx-idx base-ccy filtered)
         iex-qs    (or (get-in iq-slot [:data :valid]) [])]
 
-    ;; Unified instrument selector + Base CCY
-    (render-instrument-selector! st)
-    (same-line)
-    (set-next-item-width 95.0)
-    (let [ccy' (combo-search "Base CCY" (:base-ccy st) ccy-options)]
-      (when (not= ccy' (:base-ccy st))
-        (swap! app-state assoc :base-ccy ccy')))
-
     (render-warnings-banner! warnings)
 
     ;; Instrument identity strip (dispatched via tagged union :asset-class)
     (separator-text (str (m/instrument-label instrument)
                          "  |  Class " (name (:asset-class inst-d))
+                         "  |  Venue " (:selected-mic st)
                          "  |  FIGI " (or (:figi inst-d) "-")
                          (when-let [sp (:spread-bps cmp)]
                            (format "  |  Cross-Venue Spread: {:.1f} bps" (double sp)))))
@@ -1085,6 +1143,26 @@
                  :fee-bps fb :slippage-bps sb :initial-capital cp
                  :fx-hedged? hd :show-pipeline? pg)))
 
+      (separator-text "Local Data (CSV/JSONL)")
+      (when (= :local (:data-source st))
+        (badge 0.16 0.56 0.32 "LOCAL CSV/JSONL"))
+      (set-next-item-width 135.0)
+      (let [p' (input-text "CSV / JSONL Path" (:local-file-path st))]
+        (when (not= p' (:local-file-path st))
+          (swap! app-state assoc :local-file-path p' :local-file-errors nil)))
+      (when (button-width "Load CSV" -1.0)
+        (load-local-file! (:local-file-path @app-state)))
+      (when (= :local (:data-source st))
+        (when (button-width "Use Live Data" -1.0)
+          (swap! app-state assoc
+                 :data-source :live
+                 :local-file-errors nil
+                 :bt-cache-key nil
+                 :status-msg "Switched back to live/sample venue candles")))
+      (when-let [errs (:local-file-errors st)]
+        (doseq [line-msg errs]
+          (text-wrapped 0.80 0.25 0.18 line-msg)))
+
       (separator-text "Artifacts (.edn)")
       (when (button-width "Save Result EDN" -1.0)
         (when bt-res
@@ -1163,6 +1241,7 @@
   (let [st @app-state]
     (when (begin-root "Sparcero Market Data Workbench")
       (render-top-bar! st)
+      (render-instrument-selector! st)
       (when (begin-tab-bar "main-tabs")
         (let [cur  (:active-tab st)
               sync (:sync-tab st)]

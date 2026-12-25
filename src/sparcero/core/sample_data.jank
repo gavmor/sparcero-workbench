@@ -102,7 +102,13 @@
    "US0378331005"
    {"XETR" {"EUR" {"p" 281.90 "t" 1797959097.500000 "pcp" 280.10 "pcpt" 1797873600.0}}
     "XMIL" {"EUR" {"p" 282.05 "t" 1797959089.300000 "pcp" 280.20 "pcpt" 1797873600.0}}
-    "XLON" {"USD" {"p" 327.60 "t" 1797959091.110000 "pcp" 327.76 "pcpt" 1797873600.0}}}})
+    "XLON" {"USD" {"p" 327.60 "t" 1797959091.110000 "pcp" 327.76 "pcpt" 1797873600.0}}}
+
+   ;; German Government Bund (no Mapper entry -> exercises :venue-derived fallback + auto-venue)
+   "DE0001102580"
+   {"SINT" {"EUR" {"p" 85.78 "t" 1797959104.100000 "pcp" 85.62 "pcpt" 1797873600.0}}
+    "TGAT" {"EUR" {"p" 85.60 "t" 1797959102.500000 "pcp" 85.48 "pcpt" 1797873600.0}}
+    "XDUS" {"EUR" {"p" 85.64 "t" 1797959101.200000 "pcp" 85.50 "pcpt" 1797873600.0}}}})
 
 ;; Raw US IEX /midquote/latest payload
 (def raw-iex-midquotes
@@ -157,6 +163,7 @@
                "GB0009895292" {:base (if (= mic :XLON) 11680.0 135.50)
                                :ccy  (if (= mic :XLON) "GBX" "EUR")
                                :seed 4.1}
+               "DE0001102580" {:base 85.70  :ccy "EUR" :seed 6.3}
                {:base 280.0 :ccy "EUR" :seed 5.5})
         step (case interval
                "1m"  60.0

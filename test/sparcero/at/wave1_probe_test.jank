@@ -106,81 +106,23 @@
   (labels-matching ctx ["sharpe" "trade" "fill" "closed" "return" "drawdown" "win" "annual" "cagr"]))
 
 ;; ============================================================================
-;; GOOS Expected-Red Ledger (Un-promoted Blind Probes, Preserved Verbatim)
+;; GOOS Expected-Red Ledger (Wave 1 Complete — Ready for Wave 2 Blind Probes)
 ;;
-;; Promoted to sparcero.at.studio-acceptance-test:
-;;   - :o1-charts-range-and-currency      (promoted via M4)
-;;   - :o2-backtest-fill-timing-and-kpis  (promoted via M5)
+;; All 6 Wave 1 blind probes turned green and have been promoted to
+;; sparcero.at.studio-acceptance-test:
+;;   - :o1-charts-range-and-currency          (promoted via M4)
+;;   - :o1-azn-gbx-normalization-and-controls (promoted via M1 + M4)
+;;   - :o2-backtest-fill-timing-and-kpis      (promoted via M5)
+;;   - :o2-backtest-local-csv-recovery        (promoted via M6)
+;;   - :o4-arbitrary-eu-bond-isin-lookup      (promoted via M1 + M2)
+;;   - :o4-invalid-isin-check-digit-rejection (promoted via M1)
 ;;
-;; Policy (GOOS): Every entry below MUST stay red. If a future mutation turns
-;; one green, this runner exits non-zero on purpose to force deliberate
+;; Policy (GOOS): Every future blind probe added below MUST start red. If a
+;; mutation turns one green, this runner exits non-zero to force deliberate
 ;; promotion into studio_acceptance_test.jank and removal from this ledger.
 ;; ============================================================================
 
-(def probes
-  [{:id :o1-azn-gbx-normalization-and-controls
-    :tags #{:O1 :studio :wip}
-    :scenario "@O1 Charts/Explorer: Switch instrument to AZN (GB0009895292), check GBX->GBP normalization & venue/currency controls"
-    :expected-affordance "'Instrument' input accepting 'GB0009895292', 'Venue' selector with 'XLON', 'Currency' selector showing normalized 'GBP' (not raw 'GBX')"
-    :run
-    (fn [ctx]
-      (lookup-instrument! ctx "GB0009895292")
-      (at/open-tab! ctx :charts)
-      (select-venue! ctx "XLON")
-      (require-label! ctx "check-currency-control" "Currency")
-      (let [gbp-widgets (labels-matching ctx ["gbp"])
-            gbx-widgets (labels-matching ctx ["gbx"])]
-        (when (empty? gbp-widgets)
-          (fail! ctx "check-gbp-normalization"
-                 "visible normalized 'GBP' currency indicator for AZN XLON"
-                 (str "no GBP indicator found; GBX matches=" (pr-str gbx-widgets))))))}
-
-   {:id :o2-backtest-local-csv-recovery
-    :tags #{:O2 :studio :wip}
-    :scenario "@O2 Backtest: Local CSV/JSONL data source affordance (recovery path for unadjusted stock splits)"
-    :expected-affordance "Backtest tab -> 'CSV / JSONL Path' input + 'Load CSV' button (or Data Source selector) for user-supplied split-adjusted candles"
-    :run
-    (fn [ctx]
-      (at/open-tab! ctx :backtest)
-      (load-local-csv! ctx "/tmp/nvda_adjusted.csv"))}
-
-   {:id :o4-arbitrary-eu-bond-isin-lookup
-    :tags #{:O4 :studio :wip}
-    :scenario "@O4 Explorer: Enter arbitrary valid EU bond ISIN (DE0001102580) & verify Explorer header + venue auto-selection"
-    :expected-affordance "Unified toolbar 'Instrument' input accepting 'DE0001102580', Explorer header updating to show 'DE0001102580', and 'Venue' auto-selecting an available bond MIC rather than 'XETR'"
-    :run
-    (fn [ctx]
-      (at/open-tab! ctx :explorer)
-      (lookup-instrument! ctx "DE0001102580")
-      (let [isin-widgets (labels-matching ctx ["DE0001102580"])
-            venue-widgets (labels-matching ctx ["SINT" "TGAT" "XDUS" "Venue"])]
-        (when (empty? isin-widgets)
-          (fail! ctx "verify-bond-header"
-                 "Explorer header containing 'DE0001102580'"
-                 "entered bond ISIN not reflected in visible Explorer widgets"))
-        (when (empty? venue-widgets)
-          (fail! ctx "verify-bond-venue-autoselect"
-                 "available bond venue MIC ('SINT'/'TGAT'/'XDUS') or 'Venue' selector"
-                 "no bond venue auto-selection visible"))))}
-
-   {:id :o4-invalid-isin-check-digit-rejection
-    :tags #{:O4 :studio :wip}
-    :scenario "@O4 Explorer: Enter check-digit-invalid ISIN (DE0001102589) & verify immediate inline :invalid-isin rejection with zero network errors"
-    :expected-affordance "Unified toolbar 'Instrument' input rejecting 'DE0001102589' immediately with inline 'Invalid ISIN' warning and zero HTTP/network error messages"
-    :run
-    (fn [ctx]
-      (at/open-tab! ctx :explorer)
-      (lookup-instrument! ctx "DE0001102589")
-      (let [warns (visible-warnings ctx)
-            low-warns (mapv #(str/lower-case (str (:label %))) warns)]
-        (when-not (some #(and (str/includes? % "invalid") (str/includes? % "isin")) low-warns)
-          (fail! ctx "verify-inline-invalid-isin"
-                 "inline validation warning containing 'invalid' and 'ISIN'"
-                 (str "visible warnings=" (pr-str warns))))
-        (when (some #(or (str/includes? % "http") (str/includes? % "network") (str/includes? % "timeout") (str/includes? % "404")) low-warns)
-          (fail! ctx "verify-zero-network-errors"
-                 "zero network/HTTP error messages on invalid ISIN"
-                 (str "unexpected network error in warnings=" (pr-str warns))))))}])
+(def probes [])
 
 ;; ============================================================================
 ;; Expected-Red Ledger Runner

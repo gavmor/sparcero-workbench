@@ -345,11 +345,17 @@
                        :warnings          warnings
                        :provenance        prov}]
          (if (empty? sel-bars)
-           (r/err :empty-series :candles
-                  (if sel-ccy
-                    (str "No valid candles found for currency " (name sel-ccy))
-                    "No valid candles found in MiFID II payload")
-                  meta-map)
+           (let [avail (when (seq dropped)
+                         (str " (available: "
+                              (str/join ", " (map (fn [{:keys [currency bar-count]}]
+                                                    (str (name currency) ":" bar-count))
+                                                  dropped))
+                              ")"))]
+             (r/err :empty-series :candles
+                    (if sel-ccy
+                      (str "No valid candles found for currency " (name sel-ccy) (or avail ""))
+                      "No valid candles found in MiFID II payload")
+                    meta-map))
            (m/->candle-series sel-bars meta-map)))))))
 
 ;; 3. MiFID II intraday trade prints (JSON array or JSONL rows)

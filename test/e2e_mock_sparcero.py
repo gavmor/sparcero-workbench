@@ -235,8 +235,8 @@ def main():
             fh.write("2026-12-03,101.0,103.0,100.0,102.0,1000\n")
             fh.write("2026-12-04,102.0,104.0,101.0,103.0,-50\n")
         p_bad = run_cli(["backtest", "--strategy", "buy-and-hold", "--csv", bad_csv])
-        assert p_bad.returncode == 2 and "Line 3" in p_bad.stdout and "Line 5" in p_bad.stdout, p_bad.stdout + p_bad.stderr
-        print("ok   O3 malformed CSV rejected (exit 2) with accumulated Line 3 & Line 5 diagnostics")
+        assert p_bad.returncode == 2 and "Line 3" in p_bad.stderr and "Line 5" in p_bad.stderr and p_bad.stdout.strip() == "", p_bad.stdout + p_bad.stderr
+        print("ok   O3/M7 malformed CSV rejected (exit 2) with accumulated Line 3 & Line 5 diagnostics on stderr")
 
         # 2. Live mode against mock Sparcero server (gzip + auth isolation + ETag 304 + O4 Bund)
         cache_dir = os.path.join(tmp, "cache")
@@ -244,16 +244,21 @@ def main():
         assert p.returncode == 0 and "SAP SE" in p.stdout and "mode=live" in p.stdout, p.stdout + p.stderr
         print("ok   live resolve (Bearer auth + gzip + yyjson)")
 
-        # O4: check-digit-invalid ISIN rejected with exit 2 and ZERO outbound HTTP requests
+        # O4: check-digit-invalid ISIN rejected with exit 2 and ZERO outbound HTTP requests (clean stdout)
         req_count_before = len(REQUEST_PATHS)
         p_inv = run_cli(["prices", "--isins", "DE0001102589", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
-        assert p_inv.returncode == 2 and "invalid-isin" in p_inv.stdout and len(REQUEST_PATHS) == req_count_before, p_inv.stdout + p_inv.stderr
-        print("ok   O4 invalid check-digit ISIN rejected (exit 2, 0 outbound HTTP requests)")
+        assert p_inv.returncode == 2 and "invalid-isin" in p_inv.stderr and p_inv.stdout.strip() == "" and len(REQUEST_PATHS) == req_count_before, p_inv.stdout + p_inv.stderr
+        print("ok   O4/M7 invalid check-digit ISIN rejected on stderr (exit 2, 0 outbound HTTP requests)")
 
         # O4: live German Bund DE0001102580 across SINT, TGAT, XDUS
         p_bund = run_cli(["prices", "--isins", "DE0001102580", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
         assert p_bund.returncode == 0 and "SINT" in p_bund.stdout and "TGAT" in p_bund.stdout and "XDUS" in p_bund.stdout and "85.78 EUR" in p_bund.stdout, p_bund.stdout + p_bund.stderr
         print("ok   O4 live German Bund DE0001102580 across SINT/TGAT/XDUS")
+
+        # M7: export candles --isin DE0001102580 without --mic auto-discovers quoting venue SINT
+        p_bund_csv = run_cli(["export", "candles", "--isin", "DE0001102580", "--format", "csv"])
+        assert p_bund_csv.returncode == 0 and ",SINT" in p_bund_csv.stdout, p_bund_csv.stdout + p_bund_csv.stderr
+        print("ok   M7 export candles --isin DE0001102580 without --mic auto-discovered SINT")
 
         p = run_cli(["prices", "--pairs", "XETR:DE0007164600,XAMS:NL0010273215,XLON:NL0010273215", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
         assert p.returncode == 0 and "185.10 EUR" in p.stdout and "724.00 GBP (GBX)" in p.stdout, p.stdout + p.stderr

@@ -124,4 +124,20 @@
       (check! "M5: 5m Sharpe label surfaces annualization basis" "Sharpe (ann. 25200)" (:label (nth kpi-5m 2)))
       (check! "M5: daily Sharpe label surfaces annualization basis" "Sharpe (ann. 252)" (:label (nth kpi-1d 2)))
       (check! "M5: Trades projects positions + closed count" "3 (2 closed)" (:value (nth kpi-5m 5)))
-      (check! "M5: Fills projects total execution legs" "5" (:value (nth kpi-5m 6))))))
+      (check! "M5: Fills projects total execution legs" "5" (:value (nth kpi-5m 6))))
+    ;; M2: Optional 404 on Mapper (:resolve-isin) transitions cleanly to :not-found without NET ERROR
+    (let [req-bund (api/req-isin-resolve {:isin "DE0001102580" :token "tok"})
+          {:keys [state]}
+          (run-events
+           (sm/initial-state)
+           [[:dispatch {:slot :resolve-isin :req req-bund :decoder-fn api/decode-isin-resolve
+                        :optional-404? true :token "tok" :now-sec 400.0}]
+            [:started  {:slot :resolve-isin :handle 44 :req req-bund}]
+            [:poll-result {:slot :resolve-isin :handle 44 :outcome :complete
+                           :status 404 :headers {} :parsed-body nil :byte-count 0 :now-sec 401.0}]])
+          badge (sm/project-connection-badge "tok" state)]
+      (check! "M2: optional 404 records :not-found without :error" true
+              (and (= :not-found (get-in state [:slots :resolve-isin :status]))
+                   (nil? (get-in state [:slots :resolve-isin :error]))
+                   (empty? (sm/project-error-entries state))))
+      (check! "M2: optional 404 never flashes red NET ERROR badge" :live (:kind badge)))))

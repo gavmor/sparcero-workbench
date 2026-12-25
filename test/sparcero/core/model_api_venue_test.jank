@@ -136,4 +136,15 @@
                    (= (count bars) (count (m/series-candles cs2)))))
       (check! "unsupported export format returns [:err :unsupported-format] (never throws)" true
               (let [bad (export/export-rows :xml :candles cs)]
-                (and (r/err? bad) (= :unsupported-format (get-in bad [1 :code]))))))))
+                (and (r/err? bad) (= :unsupported-format (get-in bad [1 :code])))))
+      (check! "M7: missing explicit currency lists available venue currencies" true
+              (let [miss (api/decode-mifid-candles
+                          (sample/raw-mifid-candles-payload "GB0009895292" :XLON "5m")
+                          sample/sample-provenance
+                          {:currency-mode [:explicit :JPY]})
+                    msg  (get-in miss [1 :msg])]
+                (and (r/err? miss)
+                     (= :empty-series (get-in miss [1 :code]))
+                     (str/includes? msg "available:")
+                     (str/includes? msg "GBP:96")
+                     (str/includes? msg "EUR:3")))))))

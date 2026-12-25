@@ -84,6 +84,87 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest m1-m2-instrument-isin-lookup-and-bund-fallback-test
+  (testing "M1 & M2: Persistent Instrument selector handles arbitrary EU bond DE0001102580 (auto-venue SINT, amber :venue-derived warning, zero NET ERROR) and rejects invalid check-digit DE0001102589 inline"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (testing "Lookup German Bund DE0001102580 -> venue-derived fallback + auto-venue selection"
+          (at/lookup-instrument! ctx "DE0001102580")
+          (is (seq (at/visible-labels-matching ctx ["DE0001102580"]))
+              "Expected Explorer header to display DE0001102580")
+          (is (seq (at/visible-labels-matching ctx ["Class venue-derived"]))
+              "Expected :venue-derived asset class variant for non-Mapper bond")
+          (is (seq (at/visible-labels-matching ctx ["SINT" "TGAT" "XDUS"]))
+              "Expected bond venues SINT/TGAT/XDUS to render")
+          (is (seq (at/visible-labels-matching ctx ["WARN: venue-derived-isin"]))
+              "Expected amber :venue-derived-isin notice")
+          (is (empty? (at/visible-labels-matching ctx ["NET ERROR"]))
+              "Mapper 404 fallback must NEVER flash red NET ERROR")
+          (when (= :xvfb (:backend ctx))
+            (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-m1-bund-explorer.png"))))))
+
+        (testing "Invalid check-digit ISIN DE0001102589 rejected inline with zero network errors"
+          (at/lookup-instrument! ctx "DE0001102589")
+          (is (seq (at/visible-labels-matching ctx ["Invalid ISIN"]))
+              (str "Expected inline Invalid ISIN error; got: "
+                   (pr-str (at/visible-labels-matching ctx ["invalid" "isin" "error"]))))
+          (is (empty? (at/visible-labels-matching ctx ["NET ERROR" "HTTP"]))
+              "Invalid ISIN must fail before any HTTP request"))
+
+        (testing "Persistent Instrument bar remains available on Charts tab for AZN GB0009895292"
+          (at/open-tab! ctx :charts)
+          (at/lookup-instrument! ctx "GB0009895292")
+          (is (seq (at/visible-labels-matching ctx ["Venue: XLON"]))
+              "Expected AZN XLON auto-selected from Charts persistent bar")
+          (is (seq (at/visible-labels-matching ctx ["CCY: GBP"]))
+              "Expected GBX->GBP normalization on Charts"))
+        (finally
+          (at/stop-studio! ctx))))))
+
+(deftest m6-backtest-local-csv-ingest-and-validation-test
+  (testing "M6: Studio Backtest loads valid local CSV candles and rejects malformed multi-line CSV with accumulated line numbers"
+    (let [good-path "/tmp/sparcero_at_good.csv"
+          bad-path  "/tmp/sparcero_at_bad.csv"
+          _ (spit good-path
+                  (str "date,open,high,low,close,volume\n"
+                       "2026-12-01,100.0,102.0,99.0,101.0,1000\n"
+                       "2026-12-02,101.0,104.0,100.0,103.0,1200\n"
+                       "2026-12-03,103.0,106.0,102.0,105.0,1300\n"
+                       "2026-12-04,105.0,107.0,104.0,106.0,1100\n"))
+          _ (spit bad-path
+                  (str "date,open,high,low,close,volume\n"
+                       "2026-12-01,100.0,102.0,99.0,101.0,1000\n"
+                       "2026-12-02,100.0,95.0,94.0,95.0,1000\n"
+                       "2026-12-03,101.0,103.0,100.0,102.0,1000\n"
+                       "2026-12-04,102.0,104.0,101.0,103.0,-50\n"))
+          ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+
+        (testing "Malformed CSV reports BOTH Line 3 and Line 5 inline and does not enter local mode"
+          (at/load-local-file! ctx bad-path)
+          (is (seq (at/visible-labels-matching ctx ["Line 3"]))
+              (str "Expected Line 3 OHLC error; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Line"]))))
+          (is (seq (at/visible-labels-matching ctx ["Line 5"]))
+              "Expected Line 5 negative-volume error accumulated in same pass")
+          (is (empty? (at/visible-labels-matching ctx ["LOCAL CSV/JSONL"]))
+              "Rejected CSV must NOT activate local data mode"))
+
+        (testing "Valid CSV loads cleanly into local mode and can switch back to live data"
+          (at/load-local-file! ctx good-path)
+          (is (seq (at/visible-labels-matching ctx ["LOCAL CSV/JSONL"]))
+              "Expected LOCAL CSV/JSONL badge after loading valid CSV")
+          (is (seq (at/visible-labels-matching ctx ["Loaded 4 local bars"]))
+              "Expected status confirmation with 4 loaded local bars")
+          (is (empty? (at/visible-labels-matching ctx ["Line 3" "Line 5"]))
+              "Previous validation errors must clear on valid load")
+          (at/use-live-data! ctx)
+          (is (empty? (at/visible-labels-matching ctx ["LOCAL CSV/JSONL"]))
+              "Use Live Data should restore live/sample venue candles"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

@@ -133,6 +133,26 @@
               :same-close "Same Close (Legacy)")]
     (select-combo! ctx "Fill Timing" lbl 3)))
 
+(defn lookup-instrument!
+  "Enters an arbitrary ISIN or instrument string into the persistent Instrument toolbar."
+  [ctx query]
+  (type! ctx "Instrument" query)
+  (step! ctx 3))
+
+(defn load-local-file!
+  "Enters a local CSV/JSONL path in Backtest and clicks Load CSV."
+  [ctx file-path]
+  (type! ctx "CSV / JSONL Path" file-path)
+  (step! ctx 1)
+  (click! ctx "Load CSV")
+  (step! ctx 3))
+
+(defn use-live-data!
+  "Switches Backtest back from local CSV/JSONL to live/sample venue candles."
+  [ctx]
+  (click! ctx "Use Live Data")
+  (step! ctx 3))
+
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
   [_ctx path]

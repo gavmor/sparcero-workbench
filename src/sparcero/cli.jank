@@ -21,7 +21,7 @@
   (cpp/std._Exit (int code)))
 
 (defn- eprintln! [s]
-  (cpp/std.fprintf cpp/stderr "%s\n" (str s))
+  (cpp/std.fputs (str s "\n") cpp/stderr)
   (cpp/std.fflush cpp/stderr))
 
 ;; Imperative CLI shell (sparcero-cli.com).
@@ -58,16 +58,37 @@
          (println line))))))
 
 (defn- print-error-and-exit! [{:keys [code msg errors]}]
-  (println (str "Error [" (name (or code :error)) "]: " msg))
+  (eprintln! (str "Error [" (name (or code :error)) "]: " msg))
   (doseq [{:keys [line code msg]} errors]
-    (println (str "  " (when line (str "Line " line " "))
-                  "[" (name (or code :error)) "]: " msg)))
+    (eprintln! (str "  " (when line (str "Line " line " "))
+                    "[" (name (or code :error)) "]: " msg)))
   (exit! 2))
 
 (defn- fetch-slot! [tx-atom cache-dir opts]
   (tx/dispatch! tx-atom (assoc opts :cache-dir cache-dir))
   (tx/await-all! tx-atom cache-dir)
   (get-in @tx-atom [:slots (:slot opts)]))
+
+(defn- discover-venue-mic!
+  "When --isin is supplied without --mic, discovers the first quoting MiFID MIC
+   instead of assuming :XETR (M7)."
+  [isin token cache-dir]
+  (let [tx-atom (atom (sm/initial-state))
+        slot-r  (fetch-slot! tx-atom cache-dir
+                             {:slot       :cli/discover-mic
+                              :req        (api/req-mifid-last-prices {:isins [isin] :token token})
+                              :decoder-fn api/decode-mifid-last-prices
+                              :sample-fn  #(update (sample/load-sample-mifid-quotes)
+                                                   :valid
+                                                   (fn [qs] (vec (filter (fn [q] (= isin (:isin q))) qs))))
+                              :token      token})]
+    (tx/shutdown! tx-atom cache-dir)
+    (let [mics (->> (get-in slot-r [:data :valid])
+                    (filter #(= isin (:isin %)))
+                    (map :mic)
+                    (remove nil?)
+                    (sort-by name))]
+      (or (first mics) :XETR))))
 
 (defn- parse-currency-mode [ccy-opt]
   (if (and (string? ccy-opt) (not (str/blank? ccy-opt)))
@@ -88,7 +109,7 @@
   (let [q      (first pos)
         fmt-m  (or (:format opts) "table")]
     (when (str/blank? q)
-      (println "Error: resolve requires an ISIN, ticker, or name")
+      (eprintln! "Error: resolve requires an ISIN, ticker, or name")
       (exit! 2))
     (let [tx-atom (atom (sm/initial-state))
           q-up    (str/upper-case q)
@@ -109,7 +130,7 @@
                                  :token      token})]
       (tx/shutdown! tx-atom cache-dir)
       (if-let [err (:error slot-res)]
-        (do (println "Error:" err) (exit! 2))
+        (do (eprintln! (str "Error: " err)) (exit! 2))
         (let [inst (:data slot-res)
               d    (m/instrument-data inst)]
           (if (= fmt-m "edn")
@@ -133,7 +154,7 @@
         [pt pairs] (fmt/parse-mic-isin-pairs (:pairs opts))
         isins-res  (validate-isin-list (:isins opts))]
     (when (= :err pt)
-      (println "Error:" pairs)
+      (eprintln! (str "Error: " pairs))
       (exit! 2))
     (when (r/err? isins-res)
       (print-error-and-exit! (second isins-res)))
@@ -184,7 +205,7 @@
             mifid-slot (get-in @tx-atom [:slots :cli/mifid])]
         (tx/shutdown! tx-atom cache-dir)
         (when-let [e (or (:error fx-slot) (:error mifid-slot))]
-          (println "Error:" e)
+          (eprintln! (str "Error: " e))
           (exit! 2))
         (let [fx-idx (venue/build-fx-index (get-in fx-slot [:data :valid]))
               quotes (get-in mifid-slot [:data :valid])
@@ -234,10 +255,10 @@
         fmt-kw     (keyword (str/lower-case (or (:format opts) "csv")))
         out-path   (:out opts)]
     (when-not (contains? export/export-schemas entity-kw)
-      (println (str "Error: export entity must be one of candles, prices, trades, fx (got " (pr-str entity-str) ")"))
+      (eprintln! (str "Error: export entity must be one of candles, prices, trades, fx (got " (pr-str entity-str) ")"))
       (exit! 2))
     (when-not (contains? #{:csv :jsonl} fmt-kw)
-      (println (str "Error: unsupported --format " (name fmt-kw) " (expected csv or jsonl)"))
+      (eprintln! (str "Error: unsupported --format " (name fmt-kw) " (expected csv or jsonl)"))
       (exit! 2))
     (when-let [raw-isin (:isin opts)]
       (let [ir (m/->isin raw-isin)]
@@ -247,7 +268,10 @@
         :candles
         (let [isin     (or (when (:isin opts) (m/isin-str (second (m/->isin (:isin opts)))))
                            "DE0007164600")
-              mic      (keyword (str/upper-case (or (:mic opts) "XETR")))
+              mic      (cond
+                         (:mic opts)  (keyword (str/upper-case (:mic opts)))
+                         (:isin opts) (discover-venue-mic! isin token cache-dir)
+                         :else        :XETR)
               interval (or (:interval opts) "5m")
               rng      (:range opts)
               ccy-mode (parse-currency-mode (:currency opts))
@@ -260,17 +284,19 @@
                                                    api/decode-iex-jsonl
                                                    (fn [b p] (api/decode-mifid-candles b p {:currency-mode ccy-mode})))
                                      :jsonl?     (= mic :IEX)
-                                     :sample-fn  #(sample/load-sample-candles isin mic interval)
+                                     :sample-fn  #(sample/load-sample-candles isin mic interval {:currency-mode ccy-mode})
                                      :token      token})]
           (tx/shutdown! tx-atom cache-dir)
           (when-let [e (:error slot-res)]
-            (println "Error:" e)
+            (eprintln! (str "Error: " e))
             (exit! 2))
           (let [cs       (:data slot-res)
                 warnings (if (m/candle-series? cs) (m/series-warnings cs) [])]
-            (r/reither print-error-and-exit!
-                       #(emit-export-output! out-path % warnings)
-                       (export/export-rows fmt-kw :candles cs))))
+            (if-not (m/candle-series? cs)
+              (do (eprintln! "Error: No candles available for requested venue/currency") (exit! 2))
+              (r/reither print-error-and-exit!
+                         #(emit-export-output! out-path % warnings)
+                         (export/export-rows fmt-kw :candles cs)))))
 
         :prices
         (let [base-ccy (keyword (str/upper-case (or (:base opts) "EUR")))
@@ -308,7 +334,7 @@
                 px-slot (get-in @tx-atom [:slots :export/prices])]
             (tx/shutdown! tx-atom cache-dir)
             (when-let [e (or (:error fx-slot) (:error px-slot))]
-              (println "Error:" e)
+              (eprintln! (str "Error: " e))
               (exit! 2))
             (let [fx-idx (venue/build-fx-index (get-in fx-slot [:data :valid]))
                   quotes (get-in px-slot [:data :valid])
@@ -331,7 +357,7 @@
                                      :token      token})]
           (tx/shutdown! tx-atom cache-dir)
           (when-let [e (:error slot-res)]
-            (println "Error:" e)
+            (eprintln! (str "Error: " e))
             (exit! 2))
           (r/reither print-error-and-exit!
                      #(emit-export-output! out-path % [])
@@ -347,7 +373,7 @@
                                      :token      token})]
           (tx/shutdown! tx-atom cache-dir)
           (when-let [e (:error slot-res)]
-            (println "Error:" e)
+            (eprintln! (str "Error: " e))
             (exit! 2))
           (r/reither print-error-and-exit!
                      #(emit-export-output! out-path % [])
@@ -365,7 +391,7 @@
   (let [wl-path (or (:watchlist opts) "watchlist.edn")
         wl-res  (cache/read-edn-file wl-path)]
     (when (r/err? wl-res)
-      (println "Error:" (get-in wl-res [1 :msg]))
+      (eprintln! (str "Error: " (get-in wl-res [1 :msg])))
       (exit! 2))
     (let [{:keys [base-ccy eu-pairs iex-tickers candles]} (second wl-res)
           tx-atom (atom (sm/initial-state))]

@@ -84,13 +84,15 @@ Following GOOS, we do **not** blindly accommodate every naive failure. Each red 
 
 ---
 
-## 4. Promotion Status & Expected-Red Ledger (Updated 2026-12-24)
+## 4. Promotion Status & Expected-Red Ledger (Wave 1 Complete — 2026-12-25)
 
-Following the GOOS expected-red ledger workflow:
+All **7 Bucket 1 mutations (`M1`–`M7`)** have landed, and all **6 Wave 1 blind Studio probes** flipped green in the expected-red ledger and have been promoted into [`studio_acceptance_test.jank`](file:///home/antigravity/sparcero-workbench/test/sparcero/at/studio_acceptance_test.jank):
 
-- **Landed & Promoted:**
-  - **M3** (`gavmor/cljn-cosmo` [PR #11](https://github.com/gavmor/cljn-cosmo/pull/11), `feat/test-driver`): fixed `combo_search` kind-hint leak, filtered internal ImGui child/table container paths, and disabled `imgui.ini` under `--test-driver` / `--null-backend`.
-  - **M4** (Charts `"Venue"` + `"Currency"` Auto/Explicit selectors + AZN `XLON` multi-currency sample fixture): flipped blind probe `:o1-charts-range-and-currency` green → promoted into [`studio_acceptance_test.jank`](file:///home/antigravity/sparcero-workbench/test/sparcero/at/studio_acceptance_test.jank) (`m4-charts-venue-and-currency-selection-test`, green on both null backend and Xvfb).
-  - **M5** (Backtest `"Fill Timing"` `"Next Open"` / `"Same Close (Legacy)"` combo + monoidal `:legacy-same-close-fills` caution banner + `Sharpe (ann. 24192)`, `Trades 3 (2 closed)`, and `Fills 5` KPI strip): promoted into [`studio_acceptance_test.jank`](file:///home/antigravity/sparcero-workbench/test/sparcero/at/studio_acceptance_test.jank) (`m5-backtest-fill-timing-and-kpi-transparency-test`, green on both null backend and Xvfb).
-- **Remaining Expected-Red Ledger ([`wave1_probe_test.jank`](file:///home/antigravity/sparcero-workbench/test/sparcero/at/wave1_probe_test.jank)):**
-  - 4 un-promoted blind probes preserved verbatim (`:o1-azn-gbx-normalization-and-controls`, `:o2-backtest-local-csv-recovery`, `:o4-arbitrary-eu-bond-isin-lookup`, `:o4-invalid-isin-check-digit-rejection`) with an **all-red assertion** (`4/4 expected-red, 0 unexpected-pass`) so any future mutation (`M1`, `M2`, `M6`, `M7`) that turns one green exits non-zero and forces deliberate promotion.
+- **M1 (Persistent `"Instrument"` selector + live 12-char ISIN validation/auto-submit + Bund fixture):** Visible `"Instrument"` input + `"Go"` + `"Presets"` + `"Base CCY"` persistent across Explorer/Charts/Backtest; guarded with `:inst-buf-last` so preset selection is never overwritten by the C++ `input_text` buffer. Promoted in `m1-m2-instrument-isin-lookup-and-bund-fallback-test`.
+- **M2 (Non-fatal Mapper `404` → `:venue-derived` fallback):** `:optional-404? true` in [`transport_sm.jank`](file:///home/antigravity/sparcero-workbench/src/sparcero/core/transport_sm.jank) transitions Mapper `404` cleanly to `{:status :not-found :mode :live}` (amber `:venue-derived-isin` notice, zero red `NET ERROR`). Verified in unit tests and `m1-m2-instrument-isin-lookup-and-bund-fallback-test`.
+- **M3 (`gavmor/cljn-cosmo` [PR #11](https://github.com/gavmor/cljn-cosmo/pull/11), `feat/test-driver`):** Fixed `combo_search` kind-hint leak, filtered internal ImGui child/table container paths, disabled `imgui.ini` under `--test-driver`/`--null-backend`, and fixed `build-app.yml` GUI object cache key (`kit/cpp/**` + `build-gui.sh`).
+- **M4 (Charts `"Venue"` + `"Currency"` Auto/Explicit selectors):** Promoted in `m4-charts-venue-and-currency-selection-test` (AZN `XLON` `GBX`→`GBP` 96 bars + `:dropped-series` banner + explicit `EUR` override + `Auto` reset).
+- **M5 (Backtest `"Fill Timing"` toggle + KPI transparency):** Promoted in `m5-backtest-fill-timing-and-kpi-transparency-test` (`Sharpe (ann. 24192)`, `Trades 3 (2 closed)`, `Fills 5`, `"Next Open"` vs `"Same Close (Legacy)"` + `:legacy-same-close-fills` caution banner).
+- **M6 (Studio Backtest `"Local Data (CSV/JSONL)"` loader):** `"CSV / JSONL Path"` + `"Load CSV"` + `"Use Live Data"` + `"LOCAL CSV/JSONL"` badge + accumulated inline line-numbered error diagnostics (`Line 3` & `Line 5`). Promoted in `m6-backtest-local-csv-ingest-and-validation-test`.
+- **M7 (CLI `stderr` hygiene + available-currencies hint + optional `--mic` discovery):** Switched `eprintln!` to typed `std::fputs` on `stderr` (clean `stdout`), appended `(available: GBP:96, EUR:3)` on explicit currency miss, and auto-discovered quoting MIC (`SINT`) for `export candles --isin DE0001102580`. Verified in unit tests and `e2e_mock_sparcero.py`.
+- **Expected-Red Ledger ([`wave1_probe_test.jank`](file:///home/antigravity/sparcero-workbench/test/sparcero/at/wave1_probe_test.jank)):** Cleared (`total=0 expected-red=0 unexpected-pass=0`), ready for Wave 2 blind probes.
