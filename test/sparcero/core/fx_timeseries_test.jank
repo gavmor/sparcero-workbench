@@ -1,0 +1,136 @@
+(ns sparcero.core.fx-timeseries-test
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.export :as export]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]))
+
+(defn run-tests [check!]
+  ;; 1. Request builder hardening: query-only auth, uppercase + dedup to list
+  (let [req (api/req-fx-timeseries {:from :eur :to ["usd" "gbp" "USD"]
+                                    :start "2025-12-24" :end "2025-12-26"
+                                    :token "tok-xyz"})]
+    (check! "fx-ts req uses query-only api_key (no Authorization header)"
+            nil (get-in req [:headers "Authorization"]))
+    (check! "fx-ts req passes api_key in query"
+            "tok-xyz" (get-in req [:query "api_key"]))
+    (check! "fx-ts req uppercases & deduplicates to list"
+            "USD,GBP" (get-in req [:query "to"]))
+    (check! "fx-ts req passes start & end"
+            ["2025-12-24" "2025-12-26"]
+            [(get-in req [:query "start"]) (get-in req [:query "end"])]))
+
+  ;; 2. Accumulating Validated pre-flight: sum types & multi-error accumulation in one pass
+  (let [ok-pair (api/validate-fx-timeseries-params {:target [:pair "eur/gbp"]
+                                                    :start  "2025-12-24"
+                                                    :end    "2025-12-26"})
+        ok-ft   (api/validate-fx-timeseries-params {:target [:from-to {:from "EUR" :to "USD,GBP,USD"}]})
+        bad-acc (api/validate-fx-timeseries-params {:target [:from-to {:from "GBX" :to "ZZZ,GBX"}]
+                                                    :start  "2026-13-40"
+                                                    :end    "2026-01-01"
+                                                    :fields "bogus"})
+        bad-inv (api/validate-fx-timeseries-params {:target [:pair "EUR/EUR"]
+                                                    :start  "2026-12-24"
+                                                    :end    "2026-12-01"})
+        bad-11  (api/validate-fx-timeseries-params {:from "EUR"
+                                                    :to   ["USD" "GBP" "CHF" "JPY" "SEK" "NOK" "DKK" "CAD" "AUD" "NZD" "PLN"]})]
+    (check! "validate :pair sum type succeeds"
+            [:ok {:from :EUR :to [:GBP] :start "2025-12-24" :end "2025-12-26"}] ok-pair)
+    (check! "validate :from-to deduplicates to list"
+            [:ok {:from :EUR :to [:USD :GBP]}] ok-ft)
+    (check! "accumulating pre-flight collects all 5 errors in a single pass"
+            true (and (r/err? bad-acc)
+                      (= 5 (count (get-in bad-acc [1 :errors])))
+                      (= #{:gbx-not-fx-currency :invalid-currency :invalid-date :invalid-fields}
+                         (set (map :code (get-in bad-acc [1 :errors]))))))
+    (check! "same-currency + inverted-date-range accumulated together"
+            #{:same-currency :inverted-date-range}
+            (set (map :code (get-in bad-inv [1 :errors]))))
+    (check! "> 10 targets rejected with :too-many-targets"
+            true (contains? (set (map :code (get-in bad-11 [1 :errors]))) :too-many-targets)))
+
+  ;; 3. Data-directed 4-shape decoder: :single-full, :single-rate, :multi-full, :multi-rate
+  (let [prov {:source :live :as-of 1797960000.0 :delayed? true}
+        p-sf {"from" "EUR" "to" "GBP" "start" "2025-12-24" "end" "2025-12-26"
+              "rates" {"2025-12-26" {"rate" 0.8734 "source" "FED" "via" "USD"}
+                       "2025-12-24" {"rate" 0.87215 "source" "ECB" "via" nil}}}
+        p-sr {"from" "EUR" "to" "GBP" "start" "2025-12-24" "end" "2025-12-26"
+              "rates" {"2025-12-26" 0.8734 "2025-12-24" 0.87215}}
+        p-mf {"from" "EUR" "to" ["USD" "GBP"] "start" "2025-12-24" "end" "2025-12-26"
+              "rates" {"USD" {"2025-12-26" {"rate" 1.0405 "source" "FED" "via" nil}
+                              "2025-12-24" {"rate" 1.0412 "source" "ECB" "via" nil}}
+                       "GBP" {"2025-12-24" {"rate" 0.87215 "source" "ECB" "via" nil}}}}
+        p-mr {"from" "EUR" "to" ["USD" "GBP"] "start" "2025-12-24" "end" "2025-12-26"
+              "rates" {"USD" {"2025-12-24" 1.0412}
+                       "GBP" {"2025-12-24" 0.87215}}}
+        r-sf (api/decode-fx-timeseries p-sf prov)
+        r-sr (api/decode-fx-timeseries p-sr prov)
+        r-mf (api/decode-fx-timeseries p-mf prov)
+        r-mr (api/decode-fx-timeseries p-mr prov)]
+    (check! "classify-fx-ts-shape identifies all 4 empirical shapes"
+            [:single-full :single-rate :multi-full :multi-rate]
+            [(api/classify-fx-ts-shape p-sf)
+             (api/classify-fx-ts-shape p-sr)
+             (api/classify-fx-ts-shape p-mf)
+             (api/classify-fx-ts-shape p-mr)])
+    (check! ":single-full produces sorted :sparcero/fx-series preserving Boxing Day FED via USD"
+            true (and (r/ok? r-sf)
+                      (m/fx-series? (second r-sf))
+                      (nil? (m/check-fx-series (second r-sf)))
+                      (= ["2025-12-24" "2025-12-26"] (mapv :as-of-date (m/fx-series-rates (second r-sf))))
+                      (= "FED" (:source (second (m/fx-series-rates (second r-sf)))))
+                      (= :USD (:via (second (m/fx-series-rates (second r-sf)))))))
+    (check! ":single-rate compact mode preserves nil :source and sets :compact? true"
+            true (and (r/ok? r-sr)
+                      (:compact? (m/fx-series-meta (second r-sr)))
+                      (every? #(nil? (:source %)) (m/fx-series-rates (second r-sr)))))
+    (check! ":multi-full sorts ascending by [:as-of-date :quote]"
+            [["2025-12-24" :GBP] ["2025-12-24" :USD] ["2025-12-26" :USD]]
+            (mapv (juxt :as-of-date :quote) (m/fx-series-rates (second r-mf))))
+    (check! ":multi-rate decodes 2 compact observations across quotes"
+            2 (count (m/fx-series-rates (second r-mr)))))
+
+  ;; 4. HTTP 200 partial-invalid quirk (EUR -> USD, ZZZ with ZZZ: {}) emits :empty-fx-quote warning
+  (let [p-partial {"from" "EUR" "to" ["USD" "ZZZ"] "start" "2026-12-22" "end" "2026-12-24"
+                   "rates" {"USD" {"2026-12-22" {"rate" 1.1622 "source" "ECB" "via" nil}}
+                            "ZZZ" {}}}
+        res       (api/decode-fx-timeseries p-partial {:source :live :as-of 1.0 :delayed? true})
+        warns     (when (r/ok? res) (m/fx-series-warnings (second res)))]
+    (check! "partial-invalid HTTP 200 decodes valid USD and emits :empty-fx-quote warning for ZZZ"
+            true (and (r/ok? res)
+                      (= 1 (count (m/fx-series-rates (second res))))
+                      (= :empty-fx-quote (:code (first warns)))
+                      (= :ZZZ (get-in (first warns) [:meta :quote])))))
+
+  ;; 5. Total classifier :unexpected-shape catchall & canonical post-coercion validator
+  (let [err-200 {"error" "Unexpected upstream error"}
+        bad-to  {"from" "EUR" "to" 123 "rates" {}}
+        dec-err (api/decode-fx-timeseries err-200 {:source :live :as-of 1.0 :delayed? true})]
+    (check! "classify-fx-ts-shape routes error payloads, nil, and bad types to :unexpected-shape"
+            [:unexpected-shape :unexpected-shape :unexpected-shape]
+            [(api/classify-fx-ts-shape err-200)
+             (api/classify-fx-ts-shape nil)
+             (api/classify-fx-ts-shape bad-to)])
+    (check! "decode-fx-timeseries returns structured [:err :unexpected-shape] without throwing"
+            :unexpected-shape (get-in dec-err [1 :code])))
+  (check! "check-fx-series catches forged negative rate"
+          :invalid-fx-series
+          (:code (m/check-fx-series [:sparcero/fx-series
+                                     {:rates [{:base :EUR :quote :GBP :rate -1.0 :as-of-date "2026-12-22"}]
+                                      :meta  {}}])))
+
+  ;; 6. Tidy-long CSV & JSONL export auto-unwraps :sparcero/fx-series
+  (let [fs        (sample/load-sample-fx-timeseries {:from :EUR :to [:GBP] :start "2025-12-24" :end "2025-12-26"})
+        [ec csv]  (export/export-rows :csv :fx-history fs)
+        [ej jsl]  (export/export-rows :jsonl :fx-history fs)
+        lines     (str/split-lines csv)]
+    (check! "export :fx-history CSV emits tidy-long header + Boxing Day FED via USD row"
+            true (and (= :ok ec)
+                      (= "base,quote,rate,as_of_date,source,via" (first lines))
+                      (= 3 (count lines))
+                      (str/includes? (nth lines 2) "EUR,GBP,0.8734,2025-12-26,FED,USD")))
+    (check! "export :fx-history JSONL emits valid objects with via null/USD"
+            true (and (= :ok ej)
+                      (str/includes? jsl "\"as_of_date\":\"2025-12-24\"")
+                      (str/includes? jsl "\"via\":\"USD\"")))))

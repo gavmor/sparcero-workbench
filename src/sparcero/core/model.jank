@@ -390,25 +390,116 @@
                  :t-sec      (double t-sec)
                  :provenance provenance})))))
 
+(defn iso-date?
+  "True when `s` is a strict valid calendar \"YYYY-MM-DD\" string."
+  [s]
+  (boolean
+   (and (string? s)
+        (= 10 (count s))
+        (when-let [t (iso->epoch-sec s)]
+          (= s (epoch-sec->iso-date t))))))
+
 (defn ->fx-rate
-  [{:keys [base quote rate as-of-date source via]}]
-  (let [b (norm-ccy-kw base)
-        q (norm-ccy-kw quote)]
+  [{:keys [base quote rate as-of-date source via compact?]}]
+  (let [b    (norm-ccy-kw base)
+        q    (norm-ccy-kw quote)
+        rval (parse-double-str rate)
+        dstr (when (some? as-of-date) (str/trim (str as-of-date)))]
     (cond
       (not (and (contains? valid-currencies b)
                 (contains? valid-currencies q)))
       (r/err :unknown-currency :fx (str "Unsupported FX pair " base "->" quote))
 
-      (not (and (finite-num? rate) (pos? (double rate))))
+      (not (and (finite-num? rval) (pos? (double rval))))
       (r/err :invalid-rate :rate "FX rate must be finite and > 0")
+
+      (and (some? dstr)
+           (not (str/blank? dstr))
+           (not= dstr "identity")
+           (not (iso-date? dstr)))
+      (r/err :invalid-date :as-of-date (str "Invalid ISO date: " dstr))
 
       :else
       (r/ok {:base       b
              :quote      q
-             :rate       (double rate)
-             :as-of-date (str as-of-date)
-             :source     (str (or source "unknown"))
+             :rate       (double rval)
+             :as-of-date (or dstr "")
+             :source     (if compact?
+                           (when source (str source))
+                           (str (or source "unknown")))
              :via        (when via (norm-ccy-kw via))}))))
+
+(defn fx-series?
+  "True when `x` is a validated tagged [:sparcero/fx-series {:rates [...] :meta {...}}]."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :sparcero/fx-series (first x))
+       (map? (second x))
+       (vector? (:rates (second x)))))
+
+(defn check-fx-series
+  "Non-throwing post-coercion canonical validator for a :sparcero/fx-series.
+   Returns nil when valid, or a structured error map on invariant violation."
+  [series]
+  (cond
+    (not (fx-series? series))
+    {:code :invalid-fx-series :msg "Expected tagged :sparcero/fx-series"}
+
+    :else
+    (let [rates (:rates (second series))
+          bad   (first
+                 (keep-indexed
+                  (fn [idx row]
+                    (cond
+                      (not (and (contains? valid-currencies (:base row))
+                                (contains? valid-currencies (:quote row))))
+                      {:idx idx :code :unknown-currency :row row}
+
+                      (not (and (finite-num? (:rate row)) (pos? (double (:rate row)))))
+                      {:idx idx :code :invalid-rate :row row}
+
+                      (not (iso-date? (:as-of-date row)))
+                      {:idx idx :code :invalid-date :row row}
+
+                      :else nil))
+                  rates))]
+      (when bad
+        {:code :invalid-fx-series :msg "Malformed FX observation in series" :detail bad}))))
+
+(defn ->fx-series
+  "Smart constructor: guarantees ascending sort by [:as-of-date :quote] and
+   runs post-coercion canonical validation via check-fx-series."
+  ([rates] (->fx-series rates {}))
+  ([rates meta-map]
+   (let [v        (if (vector? rates) rates (vec rates))
+         sorted   (vec (sort-by (fn [r] [(:as-of-date r) (name (:quote r))]) v))
+         warnings (vec (or (:warnings meta-map) []))
+         candidate [:sparcero/fx-series
+                    {:rates sorted
+                     :meta  (assoc (or meta-map {}) :warnings warnings)}]]
+     (if-let [err (check-fx-series candidate)]
+       (r/err (:code err) :fx-series (:msg err))
+       (r/ok candidate)))))
+
+(defn fx-series-rates
+  "Extracts the sorted vector of FX observations from a :sparcero/fx-series."
+  [s]
+  (when-not (fx-series? s)
+    (throw "Expected validated :sparcero/fx-series"))
+  (:rates (second s)))
+
+(defn fx-series-meta
+  "Extracts the metadata map from a :sparcero/fx-series."
+  [s]
+  (when-not (fx-series? s)
+    (throw "Expected validated :sparcero/fx-series"))
+  (:meta (second s)))
+
+(defn fx-series-warnings
+  "Extracts the monoidal :warnings vector from a :sparcero/fx-series."
+  [s]
+  (vec (or (:warnings (fx-series-meta s)) [])))
 
 ;; ---------- ISO-6166 ISIN Smart Constructor (:sparcero/isin) ----------
 

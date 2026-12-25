@@ -346,3 +346,64 @@
               (api/decode-mifid-trades (raw-mifid-trades-payload isin mic)
                                        sample-provenance
                                        opts))))
+
+(defn raw-fx-timeseries-payload
+  "Offline FX /cgi/timeseries/ fixtures mirroring live empirical wire shapes:
+   - Single target EUR->GBP (includes Boxing Day 2025-12-26 FED via USD fallback)
+   - Multi target EUR->USD,GBP (nested rates[ccy][date] shape)
+   - Weekend-only range (2026-12-19..2026-12-20) -> nil (simulating 404 empty window)"
+  [{:keys [from to start end]}]
+  (let [f     (if (keyword? from) (name from) (str (or from "EUR")))
+        ts    (vec (map #(if (keyword? %) (name %) (str %))
+                        (if (sequential? to) to [to])))
+        base-curves
+        {"GBP" {"2025-12-24" {"rate" 0.87215 "source" "ECB" "via" nil}
+                "2025-12-26" {"rate" 0.87340 "source" "FED" "via" "USD"}
+                "2026-12-18" {"rate" 0.86180 "source" "ECB" "via" nil}
+                "2026-12-21" {"rate" 0.86240 "source" "ECB" "via" nil}
+                "2026-12-22" {"rate" 0.86200 "source" "ECB" "via" nil}
+                "2026-12-23" {"rate" 0.86310 "source" "ECB" "via" nil}
+                "2026-12-24" {"rate" 0.86390 "source" "ECB" "via" nil}}
+         "USD" {"2025-12-24" {"rate" 1.04120 "source" "ECB" "via" nil}
+                "2025-12-26" {"rate" 1.04050 "source" "FED" "via" nil}
+                "2026-12-18" {"rate" 1.16040 "source" "ECB" "via" nil}
+                "2026-12-21" {"rate" 1.16110 "source" "ECB" "via" nil}
+                "2026-12-22" {"rate" 1.16220 "source" "ECB" "via" nil}
+                "2026-12-23" {"rate" 1.16300 "source" "ECB" "via" nil}
+                "2026-12-24" {"rate" 1.16410 "source" "ECB" "via" nil}}
+         "CHF" {"2026-12-18" {"rate" 0.93780 "source" "ECB" "via" nil}
+                "2026-12-22" {"rate" 0.93850 "source" "ECB" "via" nil}
+                "2026-12-24" {"rate" 0.93910 "source" "ECB" "via" nil}}
+         "EUR" {"2026-12-18" {"rate" 1.16036 "source" "ECB" "via" nil}
+                "2026-12-22" {"rate" 1.16009 "source" "ECB" "via" nil}
+                "2026-12-24" {"rate" 1.15754 "source" "ECB" "via" nil}}}
+        in-range? (fn [d]
+                    (and (or (nil? start) (>= (compare d start) 0))
+                         (or (nil? end) (<= (compare d end) 0))))
+        pick-map  (fn [q]
+                    (let [src (or (get base-curves q)
+                                  {"2026-12-22" {"rate" 1.25000 "source" "ECB" "via" (when (not= f "EUR") "EUR")}})]
+                      (into {} (filter (fn [[d _]] (in-range? d)) src))))]
+    (if (= 1 (count ts))
+      (let [q  (first ts)
+            rm (pick-map q)]
+        {"from"       f
+         "to"         q
+         "start"      (or start "2025-12-24")
+         "end"        (or end "2026-12-24")
+         "ratesCount" (count rm)
+         "rates"      rm})
+      (let [nested (into {} (map (fn [q] [q (pick-map q)]) ts))
+            counts (into {} (map (fn [[q m]] [q (count m)]) nested))]
+        {"from"       f
+         "to"         ts
+         "start"      (or start "2025-12-24")
+         "end"        (or end "2026-12-24")
+         "ratesCount" counts
+         "rates"      nested}))))
+
+(defn load-sample-fx-timeseries [params]
+  (r/reither (fn [_e] (second (m/->fx-series [])))
+             identity
+             (api/decode-fx-timeseries (raw-fx-timeseries-payload params)
+                                       sample-provenance)))

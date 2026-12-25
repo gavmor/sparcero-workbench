@@ -92,4 +92,64 @@
            {:type :tx/poll :slot :trades :handle 1 :outcome :complete :status 404 :headers {} :parsed-body nil :byte-count 28}]
     :expect (fn [s]
               (and (= :not-found (get-in s [:tx :slots :trades :status]))
-                   (nil? (get-in s [:tx :slots :trades :error]))))}])
+                   (nil? (get-in s [:tx :slots :trades :error]))))}
+
+   ;; === RFC #1: Historical FX Timeseries Export (/cgi/timeseries/) ===
+
+   {:name "wave2/fx-ts-single-pair-boxing-day-fallback-csv"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/fx-timeseries
+            :raw  (sample/raw-fx-timeseries-payload {:from :EUR :to [:GBP] :start "2025-12-24" :end "2025-12-26"})}]
+    :expect (fn [s]
+              (let [fs       (:fx-series s)
+                    [ec csv] (export/export-rows :csv :fx-history fs)]
+                (and (m/fx-series? fs)
+                     (= :ok ec)
+                     (= 2 (count (m/fx-series-rates fs)))
+                     (str/starts-with? csv "base,quote,rate,as_of_date,source,via\n")
+                     (str/includes? csv "EUR,GBP,0.8734,2025-12-26,FED,USD"))))}
+
+   {:name "wave2/fx-ts-multi-currency-tidy-long-sort"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/fx-timeseries
+            :raw  (sample/raw-fx-timeseries-payload {:from :EUR :to [:USD :GBP] :start "2026-12-22" :end "2026-12-24"})}]
+    :expect (fn [s]
+              (let [fs    (:fx-series s)
+                    pairs (mapv (juxt :as-of-date :quote) (m/fx-series-rates fs))]
+                (and (= :multi-full (:shape (m/fx-series-meta fs)))
+                     (= [["2026-12-22" :GBP] ["2026-12-22" :USD]
+                         ["2026-12-23" :GBP] ["2026-12-23" :USD]
+                         ["2026-12-24" :GBP] ["2026-12-24" :USD]]
+                        pairs))))}
+
+   {:name "wave2/fx-ts-partial-invalid-200-emits-empty-quote-warning"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/fx-timeseries
+            :raw  {"from" "EUR" "to" ["USD" "ZZZ"] "start" "2026-12-22" "end" "2026-12-22"
+                   "rates" {"USD" {"2026-12-22" {"rate" 1.1622 "source" "ECB" "via" nil}}
+                            "ZZZ" {}}}}]
+    :expect (fn [s]
+              (let [fs    (:fx-series s)
+                    warns (m/fx-series-warnings fs)]
+                (and (= 1 (count (m/fx-series-rates fs)))
+                     (= :empty-fx-quote (:code (first warns)))
+                     (= :ZZZ (get-in (first warns) [:meta :quote])))))}
+
+   {:name "wave2/fx-ts-weekend-404-never-flashes-net-error"
+    :context :transport
+    :init transport
+    :cmds [{:type :tx/set-token :token "live-token"}
+           {:type          :tx/dispatch
+            :slot          :fx-history
+            :optional-404? true
+            :req           {:service :fx :method :get
+                            :url "https://fx.sparcero.com/api/1.0/cgi/timeseries/"
+                            :query {"from" "EUR" "to" "GBP" "start" "2026-12-19" "end" "2026-12-20" "api_key" "live-token"}}}
+           {:type :tx/started :slot :fx-history :handle 1}
+           {:type :tx/poll :slot :fx-history :handle 1 :outcome :complete :status 404 :headers {} :parsed-body nil :byte-count 64}]
+    :expect (fn [s]
+              (and (= :not-found (get-in s [:tx :slots :fx-history :status]))
+                   (nil? (get-in s [:tx :slots :fx-history :error]))))}])

@@ -1,5 +1,6 @@
 (ns sparcero.test-runner
   (:require [sparcero.core.backtest-experiment-test :as bt-test]
+            [sparcero.core.fx-timeseries-test :as fx-ts-test]
             [sparcero.core.model-api-venue-test :as mav-test]
             [sparcero.core.scenarios :as sc]
             [sparcero.core.tape-test :as tape-test]
@@ -27,6 +28,8 @@
     (ui-test/run-tests check!)
     (println "==> wave2 microsecond tape tests")
     (tape-test/run-tests check!)
+    (println "==> rfc1 historical fx timeseries tests")
+    (fx-ts-test/run-tests check!)
     (println "==> acceptance scenario catalog (kit.scenarios)")
     (doseq [[sname ok?] (sc/run-catalog)]
       (check! (str "scenario: " sname) true ok?))

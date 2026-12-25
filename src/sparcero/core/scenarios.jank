@@ -282,6 +282,7 @@
    :local-candles nil
    :exported      nil
    :trades        nil
+   :fx-series     nil
    :decimated     nil})
 
 (defn ingest-step [env state cmd]
@@ -315,6 +316,12 @@
               {:currency-mode (or (:currency-mode cmd) [:auto-dominant])})
              (fn [tape]
                (assoc state :trades tape)))
+
+    :ingest/fx-timeseries
+    (r->step "ingest"
+             (api/decode-fx-timeseries (:raw cmd) (:provenance env))
+             (fn [fs]
+               (assoc state :fx-series fs)))
 
     :ingest/iex-midquotes
     (r->step "ingest"

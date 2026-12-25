@@ -1,7 +1,12 @@
 # RFC 2026-12-25: `ImGuiListClipper` C++ FFI in `cljn-cosmo` (`v0.4.3`) & Virtualized Tape Consumption in `sparcero-workbench`
 
-- **Status:** Proposed (RFC for review before implementation)
+- **Status:** Accepted (2026-12-25 — implementing `cljn-cosmo v0.4.3` PR + Studio adoption)
 - **Date:** 2026-12-25
+- **Locked Review Decisions:**
+  1. **Atomic 1-resource `with-list-clipper` bracket** over pointer-stable `std::deque<ImGuiListClipper>` (`Option A`), strictly scoped to `begin_clipper`/`end_clipper` with `try`/`finally` balance (never bundling `TableHeadersRow` or scroll setup inside the same bracket).
+  2. **Single-slot (1-entry) last-key cache** in `studio.jank` keyed on `[tp :tape-segment :tape-min-size]` (avoiding unbounded `memoize` retention on 28k–50k print tapes).
+  3. **Continuous scroll + sticky headers + `Next Block (>= 50k)` jump:** replace `:tape-prev`/`:tape-next` with `table_setup_scroll_freeze(0, 1)` continuous scroll + `Next Block` jump.
+  4. **Global `ImGui::IsItemVisible()` guard** on `plot_bridge.cpp`'s `record_text_widget()` + minimal `scroll_wheel` / `td/wheel!` verb in `kit_test_driver` (`v0.4.3`) so headless ATs verify scrolled mid-tape rows.
 - **Target Repositories:** `gavmor/cljn-cosmo` (`v0.4.2` → `v0.4.3`) & `gavmor/sparcero-workbench`
 - **Related ADR:** [`2026-12-23-wave-1-trust-export-and-multi-asset.md`](./2026-12-23-wave-1-trust-export-and-multi-asset.md)
 
@@ -319,12 +324,19 @@ Inspected in `/home/antigravity/cljn-cosmo/scripts/check-ui-facade.sh` and `spar
 
 ---
 
-## 7. Open Questions for Review
+## 7. Resolved Review Decisions (Locked on Acceptance)
 
-1. **Toolbar UX — Retire `Prev Page` / `Next Page` outright, or replace with Jump-to-Row / Jump-to-Block?**
-   - *Option 1A (Cleanest):* Remove `:tape-prev` / `:tape-next` from `tape-toolbar-surface`, rely on native `ScrollY` scrollbar + mouse wheel, and add a compact `Jump to Row` (or `Next Block >= 50k`) action using `set_scroll_y` / `clipper_include_item` + `set_scroll_here_y`.
-   - *Option 1B (Minimal churn):* Remove `:tape-prev` / `:tape-next` first with native scroll only, deferring jump-to-row/jump-to-time until Wave 2/3 user feedback (also updates `o5-microsecond-tape-segments-xlon-paging-and-export-test` assertions).
-2. **`ImGui::IsItemVisible()` filter on `kit::test_driver::record_text_widget`:**
-   - Should `v0.4.3` gate `record_text_widget()` on `ImGui::IsItemVisible()` globally across `text`/`text_colored`/`text_wrapped` (cleaner `visible_widgets()` on all scrolled panes and clipped tables), or only add a clipper-specific guard? *(Global `IsItemVisible()` matches the semantic contract of `visible_widgets()`, though we should verify no existing AT asserts on off-screen text below the fold of a scrollable child pane.)*
-3. **Should `kit::test_driver` gain a `[:wheel "label" dy]` or `[:scroll-y "label" y]` command in `v0.4.3`?**
-   - Adding a small scroll command to `kit_test_driver.cpp` would let headless ATs deterministically scroll halfway down a 28,398-print tape and assert that mid-session timestamps (`13:30:00`) become visible while opening-auction timestamps (`08:00:00`) are clipped out — or should that be a separate follow-up kit PR to keep `v0.4.3` focused strictly on `ImGuiListClipper`?
+1. **Hardened Atomic 1-Resource Bracket (`with-list-clipper`):**
+   - Keeps `with-list-clipper` in `sparcero.shell.components` scoped strictly to `begin_clipper` / `end_clipper` (`try`/`finally`, never bundling `TableSetupColumn`, `TableHeadersRow`, or scroll setup inside the bracket) so nested `std::deque<ImGuiListClipper>` frames always unwind cleanly.
+   - Parameterized as `{:count n :row-height h :include-indices [...]}` enforcing three Dear ImGui invariants:
+     1. Must be entered **inside** the active `BeginTable` / `BeginChild` scope after `TableHeadersRow` so `Begin()` captures post-frozen-header `StartPosY` / `StartSeekOffsetY`.
+     2. Prefers an explicit fixed `:row-height` via `ui::text_line_height_with_spacing()` (`ImGui::GetTextLineHeightWithSpacing()`) over `-1.0f` for uniform single-line trade-tape rows, bypassing `StepNo == 0` probing and eliminating the `StepNo == 1` `IM_ASSERT(items_height > 0.0f)` crash hazard.
+     3. Calls `clipper_include_item` / `clipper_include_range` (`IncludeItemByIndex` / `IncludeItemsByIndex`) after `Begin()` and before the first `Step()` for selected/highlighted rows, and constrains counts to finite `< INT_MAX` so `End()` always advances the scrollbar cursor cleanly.
+2. **Separation of Culling & Visibility Checks:**
+   - `ImGuiListClipper` handles pre-submission vertical row culling and `TableNextColumn()` handles horizontal hidden-column culling inside clipped rows.
+   - `ImGui::IsItemVisible()` is applied strictly in `plot_bridge.cpp`'s `record_text_widget()` (globally across `text`/`text_colored`/`text_wrapped`) so `kit::test_driver/visible_widgets()` omits off-screen items in non-clipped scrolled containers without duplicating work inside the clipper loop.
+3. **O(1) Single-Slot Evicting Cache in `render-tape-tab!`:**
+   - Replaces per-frame O(N) tape filtering/summarization with a 1-entry last-key cache (`tape-view-cache`) checked via O(1) `(identical? tp (:tp c))` alongside `(= seg (:seg c))` and `(= min-sz (:min-sz c))` — avoiding both unbounded `memoize` memory leaks and O(N) deep structural equality across 28k–50k trade vectors.
+4. **Toolbar UX & `kit::test_driver` Scroll Verb in `v0.4.3`:**
+   - Replaces `:tape-prev` / `:tape-next` with continuous `ScrollY` + sticky headers (`table_setup_scroll_freeze(0, 1)`) + a `Next Block (>= 50k)` jump control.
+   - Ships `[:wheel ...]` (`td/wheel!`) in `cljn-cosmo v0.4.3` so headless ATs verify scrolled mid-tape rows, sticky headers, and `Next Block` jumps deterministically.

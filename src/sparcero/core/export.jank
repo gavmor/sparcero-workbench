@@ -122,6 +122,16 @@
                 :rate       (:rate fx)
                 :as_of_date (:as-of-date fx)
                 :source     (:source fx)
+                :via        (:via fx)})}
+
+   :fx-history
+   {:columns [:base :quote :rate :as_of_date :source :via]
+    :row-fn  (fn [fx]
+               {:base       (:base fx)
+                :quote      (:quote fx)
+                :rate       (:rate fx)
+                :as_of_date (:as-of-date fx)
+                :source     (:source fx)
                 :via        (:via fx)})}})
 
 ;; ---------- Data-Driven Format Dispatch Table (avoids defmulti defonce reload traps) ----------
@@ -151,7 +161,8 @@
 
 (defn export-rows
   "Pure entry point: returns [:ok serialized-str] or [:err ...].
-   Automatically unwraps tagged :sparcero/candle-series and :sparcero/trade-tape."
+   Automatically unwraps tagged :sparcero/candle-series, :sparcero/trade-tape,
+   and :sparcero/fx-series."
   [fmt entity-key rows]
   (if-let [{:keys [columns row-fn]} (get export-schemas entity-key)]
     (let [raw-rows (cond
@@ -161,6 +172,10 @@
                      (and (or (= entity-key :transactions) (= entity-key :trades))
                           (m/trade-tape? rows))
                      (m/tape-trades rows)
+
+                     (and (or (= entity-key :fx) (= entity-key :fx-history))
+                          (m/fx-series? rows))
+                     (m/fx-series-rates rows)
 
                      :else rows)]
       (serialize fmt columns (map row-fn raw-rows)))

@@ -158,14 +158,28 @@
                  (fn [{:keys [base]}]
                    {"base" (if (keyword? base) (name base) (or base "EUR"))})))
 
+(defn- norm-fx-to-list [to]
+  (let [raw (cond
+              (sequential? to) (mapcat #(str/split (if (keyword? %) (name %) (str %)) #",") to)
+              (keyword? to)    [(name to)]
+              (string? to)     (str/split to #",")
+              :else            [])]
+    (->> raw
+         (map (comp str/upper-case str/trim))
+         (remove str/blank?)
+         distinct
+         vec)))
+
 (def req-fx-timeseries
   (make-endpoint :fx "/cgi/timeseries/"
                  (fn [{:keys [from to start end fields]}]
-                   (cond-> {"from" (if (keyword? from) (name from) from)
-                            "to"   (if (keyword? to) (name to) to)}
-                     start  (assoc "start" start)
-                     end    (assoc "end" end)
-                     fields (assoc "fields" fields)))))
+                   (let [from-s (if (keyword? from) (str/upper-case (name from)) (str/upper-case (str/trim (str (or from "")))))
+                         to-s   (str/join "," (norm-fx-to-list to))]
+                     (cond-> {"from" from-s
+                              "to"   to-s}
+                       (and start (not (str/blank? (str start))))   (assoc "start" (str/trim (str start)))
+                       (and end (not (str/blank? (str end))))       (assoc "end" (str/trim (str end)))
+                       (and fields (not (str/blank? (str fields)))) (assoc "fields" (str/trim (str fields))))))))
 
 (def req-isin-resolve
   (make-endpoint :mapper
@@ -507,6 +521,302 @@
                        :source     (g rec "source")
                        :via        (g rec "via")})]
         (r/ok (r/decode-batch m/->fx-rate rows))))))
+
+;; 6b. Historical FX Timeseries /cgi/timeseries/ (RFC #1 — Accepted)
+;; Accumulating Validated pre-flight + data-directed 4-shape dispatch into :sparcero/fx-series.
+
+(defn- fx-err [code field msg]
+  {:code code :field field :msg msg})
+
+(defn- parse-fx-pair-target [raw-pair]
+  (let [s     (if (some? raw-pair) (str/trim (str raw-pair)) "")
+        parts (if (str/blank? s) [] (str/split s #"/"))]
+    (if (and (= 2 (count parts))
+             (not (str/blank? (first parts)))
+             (not (str/blank? (second parts))))
+      {:from (first parts) :to [(second parts)] :pair-errors []}
+      {:from nil :to [] :pair-errors [(fx-err :invalid-pair :pair
+                                              (str "Invalid --pair (expected BASE/QUOTE e.g. EUR/GBP): " raw-pair))]})))
+
+(defn validate-fx-timeseries-params
+  "Accumulating Validated pre-flight for /cgi/timeseries/ params.
+   Accepts either a tagged target sum type:
+     {:target [:pair \"EUR/GBP\"] :start ... :end ... :fields ...}
+     {:target [:from-to {:from \"EUR\" :to \"USD,GBP\"}] ...}
+   or a plain map {:from ... :to ... :start ... :end ... :fields ...}.
+   Collects every validation failure in a single pass before any HTTP dispatch."
+  [{:keys [target from to start end fields]}]
+  (let [resolved (cond
+                   (and (vector? target) (= :pair (first target)))
+                   (parse-fx-pair-target (second target))
+
+                   (and (vector? target) (= :from-to (first target)))
+                   (let [ft (second target)]
+                     {:from (:from ft) :to (:to ft) :pair-errors []})
+
+                   (some? target)
+                   {:from nil :to [] :pair-errors [(fx-err :invalid-target :target
+                                                           (str "Unknown FX target variant: " (pr-str target)))]}
+
+                   :else
+                   {:from from :to to :pair-errors []})
+        raw-from  (:from resolved)
+        raw-to    (:to resolved)
+        from-str  (cond
+                    (keyword? raw-from) (str/upper-case (name raw-from))
+                    (string? raw-from)  (str/upper-case (str/trim raw-from))
+                    (some? raw-from)    (str/upper-case (str/trim (str raw-from)))
+                    :else               "")
+        from-kw   (when (and (seq from-str) (not (str/includes? from-str ",")))
+                    (keyword from-str))
+        to-list   (norm-fx-to-list raw-to)
+        start-str (when (and (some? start) (not (str/blank? (str start))))
+                    (str/trim (str start)))
+        end-str   (when (and (some? end) (not (str/blank? (str end))))
+                    (str/trim (str end)))
+        fields-s  (when (and (some? fields) (not (str/blank? (str fields))))
+                    (str/trim (str fields)))
+        errs0     (vec (:pair-errors resolved))
+        errs1     (if (seq (:pair-errors resolved))
+                    errs0
+                    (cond
+                      (str/blank? from-str)
+                      (conj errs0 (fx-err :missing-currency :from "Missing required --from currency"))
+
+                      (str/includes? from-str ",")
+                      (conj errs0 (fx-err :invalid-currency :from
+                                          (str "Invalid from currency (expected single 3-letter code): " raw-from)))
+
+                      (= from-str "GBX")
+                      (conj errs0 (fx-err :gbx-not-fx-currency :from
+                                          "Use GBP for FX rates; GBX is a quote sub-unit"))
+
+                      (not (contains? m/valid-currencies from-kw))
+                      (conj errs0 (fx-err :invalid-currency :from
+                                          (str "Unsupported FX currency: " from-str)))
+
+                      :else errs0))
+        valid-from (when (and from-kw (contains? m/valid-currencies from-kw)) from-kw)
+        errs2     (if (seq (:pair-errors resolved))
+                    errs1
+                    (let [e-empty (if (empty? to-list)
+                                    (conj errs1 (fx-err :missing-currency :to "Missing required --to currency"))
+                                    errs1)
+                          e-max   (if (> (count to-list) 10)
+                                    (conj e-empty (fx-err :too-many-targets :to
+                                                          (str "Too many currencies in to (" (count to-list) "): at most 10")))
+                                    e-empty)]
+                      (reduce (fn [acc code-s]
+                                (let [kw (keyword code-s)]
+                                  (cond
+                                    (= code-s "GBX")
+                                    (conj acc (fx-err :gbx-not-fx-currency :to
+                                                      "Use GBP for FX rates; GBX is a quote sub-unit"))
+
+                                    (not (contains? m/valid-currencies kw))
+                                    (conj acc (fx-err :invalid-currency :to
+                                                      (str "Unsupported FX currency: " code-s)))
+
+                                    (and valid-from (= kw valid-from))
+                                    (conj acc (fx-err :same-currency :to
+                                                      (str "from and to must be different (" code-s ")")))
+
+                                    :else acc)))
+                              e-max
+                              to-list)))
+        start-ok? (or (nil? start-str) (m/iso-date? start-str))
+        end-ok?   (or (nil? end-str) (m/iso-date? end-str))
+        errs3     (cond-> errs2
+                    (not start-ok?)
+                    (conj (fx-err :invalid-date :start
+                                  (str "Invalid start date (use YYYY-MM-DD): " start-str)))
+
+                    (not end-ok?)
+                    (conj (fx-err :invalid-date :end
+                                  (str "Invalid end date (use YYYY-MM-DD): " end-str)))
+
+                    (and start-str end-str start-ok? end-ok? (pos? (compare start-str end-str)))
+                    (conj (fx-err :inverted-date-range :start
+                                  (str "start (" start-str ") must not be after end (" end-str ")")))
+
+                    (and fields-s (not= fields-s "rate"))
+                    (conj (fx-err :invalid-fields :fields
+                                  (str "Invalid fields parameter: only \"rate\" is supported (got " fields-s ")"))))]
+    (if (seq errs3)
+      (r/err :invalid-fx-params :fx
+             (str "FX timeseries validation failed (" (count errs3) " error"
+                  (when (> (count errs3) 1) "s") ")")
+             {:errors errs3})
+      (r/ok (cond-> {:from valid-from
+                     :to   (mapv keyword to-list)}
+              start-str (assoc :start start-str)
+              end-str   (assoc :end end-str)
+              fields-s  (assoc :fields fields-s))))))
+
+(defn- fx-ts-sample-leaf [multi? rates]
+  (if multi?
+    (first (for [[_ bucket] rates
+                 :when (and (map? bucket) (seq bucket))
+                 [_ v] bucket]
+             v))
+    (first (vals rates))))
+
+(defn- valid-ccy-token? [v]
+  (or (keyword? v) (and (string? v) (not (str/blank? v)))))
+
+(defn classify-fx-ts-shape
+  "Total classifier for /cgi/timeseries/ wire payloads:
+   :single-full | :single-rate | :multi-full | :multi-rate | :unexpected-shape."
+  [body-edn]
+  (let [from-raw (when (map? body-edn) (g body-edn "from"))
+        to-raw   (when (map? body-edn) (g body-edn "to"))
+        rates    (when (map? body-edn) (g body-edn "rates"))
+        err-raw  (when (map? body-edn) (g body-edn "error"))
+        to-ok?   (or (valid-ccy-token? to-raw)
+                     (and (sequential? to-raw)
+                          (seq to-raw)
+                          (every? valid-ccy-token? to-raw)))]
+    (if (or (some? err-raw)
+            (not (valid-ccy-token? from-raw))
+            (not to-ok?)
+            (not (map? rates)))
+      :unexpected-shape
+      (let [multi?   (sequential? to-raw)
+            leaf     (fx-ts-sample-leaf multi? rates)
+            compact? (number? leaf)]
+        (cond
+          (and (not multi?) (not compact?)) :single-full
+          (and (not multi?) compact?)       :single-rate
+          (and multi? (not compact?))       :multi-full
+          :else                             :multi-rate)))))
+
+(defn- reduce-fx-buckets
+  "Single-pass eager reducer over {quote-str -> {date-str -> leaf}} buckets.
+   Avoids lazy head retention on 28-year multi-currency responses."
+  [base-kw to-strs buckets leaf->input compact?]
+  (reduce
+   (fn [acc q-str]
+     (let [q-bucket (or (get buckets q-str)
+                        (get buckets (keyword q-str)))
+           q-kw     (keyword (str/upper-case q-str))]
+       (if-not (and (map? q-bucket) (seq q-bucket))
+         (-> acc
+             (assoc-in [:counts q-kw] 0)
+             (update :warnings conj
+                     (r/warn :empty-fx-quote
+                             (str "FX timeseries returned 0 observations for "
+                                  (name base-kw) "->" (name q-kw))
+                             {:base base-kw :quote q-kw})))
+         (let [res (reduce
+                    (fn [inner [d-raw leaf]]
+                      (let [d-str (if (keyword? d-raw) (name d-raw) (str d-raw))
+                            r-obs (if-not (m/iso-date? d-str)
+                                    (r/err :invalid-date :as-of-date
+                                           (str "Malformed FX date key: " d-str))
+                                    (m/->fx-rate (leaf->input base-kw q-kw d-str leaf)))]
+                        (if (r/ok? r-obs)
+                          (-> inner
+                              (update :valid conj (second r-obs))
+                              (update :q-count inc))
+                          (update inner :errors conj (second r-obs)))))
+                    {:valid (:valid acc) :errors (:errors acc) :q-count 0}
+                    q-bucket)
+               qc  (:q-count res)
+               acc' (-> acc
+                        (assoc :valid (:valid res) :errors (:errors res))
+                        (assoc-in [:counts q-kw] qc))]
+           (if (zero? qc)
+             (update acc' :warnings conj
+                     (r/warn :empty-fx-quote
+                             (str "FX timeseries returned 0 valid observations for "
+                                  (name base-kw) "->" (name q-kw))
+                             {:base base-kw :quote q-kw}))
+             acc')))))
+   {:valid [] :errors [] :counts {} :warnings [] :compact? compact?}
+   to-strs))
+
+(defn- full-leaf->input [base-kw q-kw d-str leaf]
+  (if (map? leaf)
+    {:base       base-kw
+     :quote      q-kw
+     :rate       (g leaf "rate")
+     :as-of-date d-str
+     :source     (g leaf "source")
+     :via        (g leaf "via")
+     :compact?   false}
+    {:base base-kw :quote q-kw :rate nil :as-of-date d-str}))
+
+(defn- rate-leaf->input [base-kw q-kw d-str leaf]
+  {:base       base-kw
+   :quote      q-kw
+   :rate       leaf
+   :as-of-date d-str
+   :source     nil
+   :via        nil
+   :compact?   true})
+
+(def fx-ts-normalizers
+  "Data-directed dispatch table for the four empirical /cgi/timeseries/ wire shapes."
+  {:single-full
+   (fn [base-kw to-raw rates]
+     (let [q-str (if (keyword? to-raw) (name to-raw) (str to-raw))]
+       (reduce-fx-buckets base-kw [q-str] {q-str rates} full-leaf->input false)))
+
+   :single-rate
+   (fn [base-kw to-raw rates]
+     (let [q-str (if (keyword? to-raw) (name to-raw) (str to-raw))]
+       (reduce-fx-buckets base-kw [q-str] {q-str rates} rate-leaf->input true)))
+
+   :multi-full
+   (fn [base-kw to-raw rates]
+     (let [to-strs (mapv #(if (keyword? %) (name %) (str %)) to-raw)]
+       (reduce-fx-buckets base-kw to-strs rates full-leaf->input false)))
+
+   :multi-rate
+   (fn [base-kw to-raw rates]
+     (let [to-strs (mapv #(if (keyword? %) (name %) (str %)) to-raw)]
+       (reduce-fx-buckets base-kw to-strs rates rate-leaf->input true)))})
+
+(defn decode-fx-timeseries
+  "Data-directed single-pass decoder for /cgi/timeseries/ into tagged :sparcero/fx-series.
+   Uses a total classifier (:single-full | :single-rate | :multi-full | :multi-rate | :unexpected-shape),
+   defensive non-throwing coercion, Writer-style monoidal :warnings (:empty-fx-quote /
+   :dropped-invalid-fx-rows), and post-coercion canonical check via m/->fx-series -> m/check-fx-series."
+  [body-edn prov]
+  (let [shape   (classify-fx-ts-shape body-edn)
+        norm-fn (get fx-ts-normalizers shape)]
+    (if-not norm-fn
+      (r/err :unexpected-shape :fx
+             (str "Unexpected FX timeseries payload shape"
+                  (when-let [e (when (map? body-edn) (g body-edn "error"))]
+                    (str ": " e))))
+      (let [base-kw   (m/norm-ccy-kw (g body-edn "from"))
+            to-raw    (g body-edn "to")
+            rates     (g body-edn "rates")
+            {:keys [valid errors counts warnings compact?]} (norm-fn base-kw to-raw rates)
+            to-kws    (if (sequential? to-raw)
+                        (mapv m/norm-ccy-kw to-raw)
+                        [(m/norm-ccy-kw to-raw)])
+            all-warns (cond-> warnings
+                        (seq errors)
+                        (conj (r/warn :dropped-invalid-fx-rows
+                                      (str "Dropped " (count errors) " invalid FX observation(s)")
+                                      {:count (count errors)})))]
+        (if (empty? valid)
+          (r/err :empty-fx-series :fx
+                 "No valid FX timeseries observations decoded"
+                 {:errors errors :warnings all-warns})
+          (m/->fx-series valid
+                         {:from       base-kw
+                          :to         to-kws
+                          :start      (g body-edn "start")
+                          :end        (g body-edn "end")
+                          :shape      shape
+                          :compact?   compact?
+                          :counts     counts
+                          :errors     errors
+                          :warnings   all-warns
+                          :provenance prov}))))))
 
 ;; 7. ISIN Mapper /isin/{ISIN} (O4 — tagged union :sparcero/instrument + 404 fallback)
 ;; Wire shape: {"isin":"US0378331005","resolved":{"figi":"...","name":"APPLE INC","ticker":"AAPL"},

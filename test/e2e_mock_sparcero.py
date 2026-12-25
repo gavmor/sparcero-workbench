@@ -103,6 +103,51 @@ class MockSparcero(http.server.BaseHTTPRequestHandler):
                     "GBP": {"asOfDate": "2026-12-22", "rate": 0.8620, "source": "ECB", "via": None},
                 },
             })
+        elif parsed.path.startswith("/fx/api/1.0/cgi/timeseries/"):
+            if auth is not None:
+                AUTH_VIOLATIONS.append(f"fx timeseries leaked Authorization header: {auth}")
+            if qs.get("api_key") != ["test-token-123"]:
+                AUTH_VIOLATIONS.append(f"fx timeseries missing api_key: {qs}")
+            start = (qs.get("start") or [""])[0]
+            end = (qs.get("end") or [""])[0]
+            to_param = (qs.get("to") or ["GBP"])[0]
+            if start == "2026-12-19" and end == "2026-12-20":
+                raw = json.dumps({"error": "No rates found for these currencies between these dates"}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif "," in to_param:
+                self._send_json({
+                    "from": "EUR",
+                    "to": ["USD", "GBP"],
+                    "start": start or "2025-12-24",
+                    "end": end or "2025-12-26",
+                    "ratesCount": {"USD": 2, "GBP": 2},
+                    "rates": {
+                        "USD": {
+                            "2025-12-24": {"rate": 1.0412, "source": "ECB", "via": None},
+                            "2025-12-26": {"rate": 1.0405, "source": "FED", "via": None},
+                        },
+                        "GBP": {
+                            "2025-12-24": {"rate": 0.87215, "source": "ECB", "via": None},
+                            "2025-12-26": {"rate": 0.8734, "source": "FED", "via": "USD"},
+                        },
+                    },
+                })
+            else:
+                self._send_json({
+                    "from": "EUR",
+                    "to": "GBP",
+                    "start": start or "2025-12-24",
+                    "end": end or "2025-12-26",
+                    "ratesCount": 2,
+                    "rates": {
+                        "2025-12-24": {"rate": 0.87215, "source": "ECB", "via": None},
+                        "2025-12-26": {"rate": 0.8734, "source": "FED", "via": "USD"},
+                    },
+                })
         elif parsed.path.startswith("/iex/api/1.0/midquote/latest"):
             if auth is not None:
                 AUTH_VIOLATIONS.append(f"iex leaked Authorization header: {auth}")
@@ -156,16 +201,16 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "76/76 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (76/76 passed)")
+        assert p.returncode == 0 and "80/80 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (80/80 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave1/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave2/"])
-        assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios --filter wave2/ (6/6 passed)")
+        assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave2/ (10/10 passed)")
 
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -228,6 +273,23 @@ def main():
         p_fx = run_cli(["export", "fx", "--base", "EUR", "--format", "csv", "--out", fx_csv])
         assert p_fx.returncode == 0 and open(fx_csv).readline().strip() == "base,quote,rate,as_of_date,source,via"
         print("ok   O3 export fx CSV --out")
+
+        # RFC #1: export fx-history (offline --pair, multi-to JSONL, flag guards, accumulating pre-flight)
+        p_fxh = run_cli(["export", "fx-history", "--pair", "EUR/GBP", "--start", "2025-12-24", "--end", "2025-12-26", "--format", "csv"])
+        fxh_lines = [l.strip() for l in p_fxh.stdout.splitlines() if l.strip()]
+        assert p_fxh.returncode == 0 and fxh_lines[0] == "base,quote,rate,as_of_date,source,via" and len(fxh_lines) == 3 and "EUR,GBP,0.8734,2025-12-26,FED,USD" in fxh_lines[2], p_fxh.stdout + p_fxh.stderr
+        print("ok   RFC #1 offline export fx-history --pair EUR/GBP CSV (Boxing Day FED via USD)")
+
+        p_fxm = run_cli(["export", "fx-history", "--from", "EUR", "--to", "USD,GBP", "--start", "2026-12-22", "--end", "2026-12-24", "--format", "jsonl"])
+        fxm_objs = [json.loads(l) for l in p_fxm.stdout.splitlines() if l.strip()]
+        assert p_fxm.returncode == 0 and len(fxm_objs) == 6 and [(o["as_of_date"], o["quote"]) for o in fxm_objs[:2]] == [("2026-12-22", "GBP"), ("2026-12-22", "USD")], p_fxm.stdout + p_fxm.stderr
+        print("ok   RFC #1 offline export fx-history --from EUR --to USD,GBP JSONL (tidy-long sorted)")
+
+        p_fxbad1 = run_cli(["export", "fx", "--from", "EUR", "--to", "GBP"])
+        assert p_fxbad1.returncode == 2 and "fx-history" in p_fxbad1.stderr and p_fxbad1.stdout.strip() == "", p_fxbad1.stdout + p_fxbad1.stderr
+        p_fxbad2 = run_cli(["export", "fx-history", "--base", "EUR"])
+        assert p_fxbad2.returncode == 2 and "--base" in p_fxbad2.stderr and p_fxbad2.stdout.strip() == "", p_fxbad2.stdout + p_fxbad2.stderr
+        print("ok   RFC #1 mutually exclusive flag guards rejected on stderr (exit 2)")
 
         p_rt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12", "--csv", sap_csv])
         assert p_rt.returncode in (0, 1) and "PASS" in p_rt.stdout, p_rt.stdout + p_rt.stderr
@@ -298,6 +360,25 @@ def main():
         p3 = run_cli(["backtest", "--strategy", "buy-and-hold", "--snapshot", snap])
         assert p3.returncode == 0 and "PASS" in p3.stdout, p3.stdout + p3.stderr
         print("ok   backtest replay from sync-generated frozen snapshot")
+
+        # RFC #1 live mock: accumulating pre-flight rejects bad params with 0 outbound HTTP requests
+        req_count_before_fx = len(REQUEST_PATHS)
+        p_fx_inv = run_cli(["export", "fx-history", "--from", "GBX", "--to", "ZZZ", "--start", "2026-13-40", "--cache-dir", cache_dir], env=mock_env)
+        assert p_fx_inv.returncode == 2 and "gbx-not-fx-currency" in p_fx_inv.stderr and "invalid-currency" in p_fx_inv.stderr and "invalid-date" in p_fx_inv.stderr and p_fx_inv.stdout.strip() == "" and len(REQUEST_PATHS) == req_count_before_fx, p_fx_inv.stdout + p_fx_inv.stderr
+        print("ok   RFC #1 accumulating pre-flight rejected 3 errors on stderr (exit 2, 0 outbound HTTP requests)")
+
+        # RFC #1 live mock: single-pair & multi-to timeseries over query-only api_key auth
+        p_fx_live = run_cli(["export", "fx-history", "--pair", "EUR/GBP", "--start", "2025-12-24", "--end", "2025-12-26", "--format", "csv", "--cache-dir", cache_dir], env=mock_env)
+        assert p_fx_live.returncode == 0 and "EUR,GBP,0.8734,2025-12-26,FED,USD" in p_fx_live.stdout, p_fx_live.stdout + p_fx_live.stderr
+        p_fx_multi = run_cli(["export", "fx-history", "--from", "EUR", "--to", "USD,GBP", "--start", "2025-12-24", "--end", "2025-12-26", "--format", "jsonl", "--cache-dir", cache_dir], env=mock_env)
+        fx_live_objs = [json.loads(l) for l in p_fx_multi.stdout.splitlines() if l.strip()]
+        assert p_fx_multi.returncode == 0 and len(fx_live_objs) == 4, p_fx_multi.stdout + p_fx_multi.stderr
+        print("ok   RFC #1 live export fx-history (single + multi-to, query-only api_key auth)")
+
+        # RFC #1 live mock: pre-validated weekend-only 404 emits header-only CSV + stderr warning (exit 0)
+        p_fx_wknd = run_cli(["export", "fx-history", "--pair", "EUR/GBP", "--start", "2026-12-19", "--end", "2026-12-20", "--format", "csv", "--cache-dir", cache_dir], env=mock_env)
+        assert p_fx_wknd.returncode == 0 and p_fx_wknd.stdout.strip() == "base,quote,rate,as_of_date,source,via" and "no-fx-rates-in-range" in p_fx_wknd.stderr, p_fx_wknd.stdout + p_fx_wknd.stderr
+        print("ok   RFC #1 live weekend-only 404 emits header-only CSV + stderr warning (exit 0)")
 
         assert not AUTH_VIOLATIONS, f"Auth violations: {AUTH_VIOLATIONS}"
         print("ok   zero auth-isolation violations across all 4 Sparcero services")

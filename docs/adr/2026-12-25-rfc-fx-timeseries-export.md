@@ -1,7 +1,12 @@
 # RFC 2026-12-25: Historical FX Timeseries Export (`fx.sparcero.com/api/1.0/cgi/timeseries/`)
 
-- **Status:** Proposed (RFC for review before implementation)
+- **Status:** Accepted (2026-12-25 — implementing with review decisions below)
 - **Date:** 2026-12-25
+- **Locked Review Decisions:**
+  1. **Separate `export fx-history` entity** (not overloaded `export fx`); parse `--pair EUR/GBP` vs `--from`/`--to` into explicit tagged sum types at the CLI boundary so mutually exclusive flag combinations are unrepresentable.
+  2. **Data-directed 4-shape dispatch + post-coercion check:** classify raw payloads into `:single-full`, `:single-rate`, `:multi-full`, or `:multi-rate`, dispatch through `fx-ts-normalizers`, coerce via `m/->fx-rate`, and validate with non-throwing `m/check-fx-series`.
+  3. **Accumulating `Validated` pre-flight** (`validate-fx-timeseries-params`): collect all invalid currencies/dates in one pass (`exit 2`, zero HTTP); treat pre-validated empty-window `HTTP 404` via `:optional-404? true` as header-only CSV + `stderr` warning (`exit 0`).
+  4. **CLI full metadata only:** decode `fields=rate` in `sparcero.core.api`, keep CLI on tidy-long `base,quote,rate,as_of_date,source,via` to preserve holiday fallback provenance (`FED via USD`).
 - **Related Docs:**
   - [ADR 2026-12-23: Wave 1 — MiFID II Trust, Backtest Hygiene, CLI Data Pipe & Arbitrary ISIN Lookup](./2026-12-23-wave-1-trust-export-and-multi-asset.md)
   - [Wave 1 GOOS Blind Acceptance Probe & Triage Report](../wip-probe-report.md) (Bucket 3 deferral)
@@ -323,13 +328,17 @@ EUR,USD,1.0704,2026-12-16,ECB,
 
 ---
 
-## 7. Open Questions for Review
+## 7. Resolved Review Decisions (Locked on Acceptance)
 
-1. **CLI surface — overload `export fx` vs. dedicated `export fx-history` (and `--pair` sugar)?**
-   - *Proposal:* Overload `export fx` (`--base` for latest snapshot; `--from`/`--to`/`--start`/`--end` for historical timeseries; mutual exclusion enforced with exit `2`) and omit `--pair EUR/GBP` sugar in v1 to stay 1:1 with the wire API and multi-`to`. Should we keep `export fx` overloaded or introduce `export fx-history` as a separate sub-entity? Should `--pair EUR/GBP` be accepted as CLI sugar desugaring to `--from EUR --to GBP`?
-2. **Weekend-only / holiday-only `HTTP 404` behavior — hard error (`exit 2`) vs. empty CSV header + warning (`exit 0`)?**
-   - *Context:* Sparcero returns the exact same `HTTP 404 {"error":"No rates found for these currencies between these dates"}` for both invalid currencies (`ZZZ`) and valid-pair weekend-only ranges (`2026-12-19..2026-12-20`). Because pre-flight validation already catches invalid currencies against `m/valid-currencies`, a live `404` on a pre-validated pair almost always means "no business-day fixings in this date window" (analogous to `export transactions` using `:optional-404? true` on quiet bond days).
-   - *Proposal:* Decide whether a pre-validated live `404` should fail fast (`exit 2`) or mirror `export transactions` (`:optional-404? true` → header-only CSV / empty JSONL + `WARNING [no-fx-rates-in-range]` on `stderr`, `exit 0`).
-3. **Should the CLI expose `--fields rate` (compact mode) or always request full metadata?**
-   - *Context:* Even 28 full years (`7,257` rows) is only `42.1 KB` gzipped (`403 ms`) with full `source` + `via` metadata vs. `33.0 KB` (`169 ms`) with `fields=rate`.
-   - *Proposal:* Always decode both full and `fields=rate` shapes inside `api/decode-fx-timeseries` (protocol completeness), default CLI to full metadata so `source`/`via` provenance is never silently dropped, and decide whether to expose an opt-in `--fields rate` flag on CLI or keep it API-only.
+1. **Dedicated `export fx-history` with Sum-Typed CLI Parsing:**
+   - Kept `export fx-history` strictly separate from `export fx` (`--base` latest snapshot) so conflicting flag combinations are unrepresentable by construction.
+   - Parsed `--pair EUR/GBP` vs. `--from`/`--to` into explicit sum-type variants (`[:pair ...]` | `[:from-to {:from ... :to ...}]`) at the CLI boundary; rejected `--base` on `fx-history`, timeseries flags on `fx`, and mixing `--pair` with `--from`/`--to` with `exit 2` on `stderr`.
+2. **Separated Effects — Hard `Validated` Pre-Flight vs. Soft Writer `:warnings`:**
+   - Pre-flight currency/CLI validation (`api/validate-fx-timeseries-params`) uses applicative `Validated` accumulation: collects every hard error (`:gbx-not-fx-currency`, `:invalid-currency`, `:same-currency`, `:too-many-targets`, `:invalid-date`, `:inverted-date-range`, `:invalid-fields`) in a single pass and halts with `exit 2` before any network or file I/O.
+   - Non-fatal runtime notices (`:empty-fx-quote` on `HTTP 200` `USD,ZZZ`, `:dropped-invalid-fx-rows`, `:no-fx-rates-in-range`) are accumulated in a Writer-style monoidal `:warnings` vector alongside the exported `:sparcero/fx-series` so one empty bucket never aborts valid quotes.
+3. **Total Data-Directed Shape Classifier + Defensive Coercion:**
+   - `classify-fx-ts-shape` is total across `:single-full`, `:single-rate`, `:multi-full`, `:multi-rate`, and an explicit `:unexpected-shape` catchall (handling non-maps, HTTP 200 `{"error": ...}` bodies, and malformed fields without throwing), paired with defensive coercion via `m/->fx-rate` and post-coercion canonical checking via `m/check-fx-series`.
+4. **Pre-Validated Empty-Window `HTTP 404` → `exit 0` + Warning:**
+   - Mirrors `export transactions` (`:optional-404? true`): after pre-flight confirms valid currencies, a weekend/holiday `404` emits header-only CSV (or empty JSONL) on `stdout`, `WARNING [no-fx-rates-in-range]` on `stderr`, and exits `0`. Invalid currencies or transport errors continue to exit `2`.
+5. **Full Metadata on CLI (`fields=rate` API-only):**
+   - CLI always requests full metadata so tidy-long `base,quote,rate,as_of_date,source,via` preserves per-day fallback provenance (e.g. Boxing Day `FED via USD`); `fields=rate` compact decoding remains supported in `api/decode-fx-timeseries` for programmatic callers.

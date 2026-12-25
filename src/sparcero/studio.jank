@@ -1061,15 +1061,32 @@
         (pop-font))
       (end-table))))
 
+;; Single-slot (1-entry) last-key cache for pure tape projections.
+;; Evicts the prior tape immediately on key change (avoids unbounded memoize memory growth
+;; across 28k-50k print tapes while keeping steady-state 60Hz frame time O(1)).
+(def tape-view-cache (atom {:tp nil :seg nil :min-sz nil :val nil}))
+
+(defn- cached-tape-view [tp seg min-sz]
+  (let [c @tape-view-cache]
+    (if (and (identical? tp (:tp c))
+             (= seg (:seg c))
+             (= min-sz (:min-sz c))
+             (some? (:val c)))
+      (:val c)
+      (let [all-tr   (if tp (m/tape-trades tp) [])
+            segments (tape/available-segments all-tr)
+            filtered (tape/filter-trades all-tr {:segment-mic seg :min-size min-sz})
+            summary  (tape/summarize-tape filtered)
+            v        {:segments segments :filtered filtered :summary summary}]
+        (reset! tape-view-cache {:tp tp :seg seg :min-sz min-sz :val v})
+        v))))
+
 (defn- render-tape-tab! [st]
   (let [tp       (current-trade-tape st)
-        all-tr   (if tp (m/tape-trades tp) [])
         venues   (available-venue-mics st)
-        segments (tape/available-segments all-tr)
         ccys     (tape/available-currencies tp (:tape-currency-mode st))
-        filtered (tape/filter-trades all-tr {:segment-mic (:tape-segment st)
-                                             :min-size    (:tape-min-size st)})
-        summary  (tape/summarize-tape filtered)
+        {:keys [segments filtered summary]}
+        (cached-tape-view tp (:tape-segment st) (:tape-min-size st))
         pg       (tape/page-slice filtered (:tape-page st) tape-page-size)
         ts       (surf/tape-toolbar-surface st venues segments ccys pg)
         warns    (if tp (m/tape-warnings tp) [])]
