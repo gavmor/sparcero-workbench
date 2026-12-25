@@ -126,17 +126,18 @@
   [ctx ccy]
   (select-combo! ctx "Currency" ccy 3))
 
-(defn next-tape-page!
-  "Advances the Transaction Tape by one page."
-  [ctx]
-  (click! ctx "Next Page")
+(defn wheel!
+  "Scrolls the mouse wheel vertically by `delta-y` over the visible widget matching
+   `label` (or viewport center if nil/\"\"). Negative scrolls down; positive up."
+  [ctx label delta-y]
+  (check! (td/wheel! label delta-y) (str "Failed wheel over " (pr-str label)))
   (step! ctx 2))
 
-(defn prev-tape-page!
-  "Moves the Transaction Tape back one page."
+(defn next-tape-block!
+  "Clicks Next Block (>= 50k) on the Transaction Tape tab to jump to the next block print."
   [ctx]
-  (click! ctx "Prev Page")
-  (step! ctx 2))
+  (click! ctx "Next Block (>= 50k)")
+  (step! ctx 3))
 
 (defn export-tape-csv!
   "Exports the active filtered Transaction Tape to CSV."

@@ -119,11 +119,12 @@
     :show-vwap?       true
     :show-trades?     true
     :log-x?           false
-    ;; Wave 2 (O5) Microsecond Transaction Tape controls
+    ;; Wave 2 (O5 + RFC #2) Microsecond Transaction Tape controls
     :tape-segment       "ALL"
     :tape-min-size      0.0
     :tape-currency-mode [:auto-dominant]
-    :tape-page          0
+    :tape-focus-idx     nil
+    :tape-scroll-to-idx nil
     :tape-status-msg    ""
     ;; Backtest params
     :strategy         "sma-crossover"
@@ -349,6 +350,15 @@
                    :cache-dir  cache-dir})
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
 
+(defn- load-studio-sample-trades [isin mic opts]
+  (let [base (sample/load-sample-trades isin mic opts)
+        raw  (tx/getenv-str "SPARCERO_SYNTH_TAPE_COUNT")
+        n    (when (and raw (not (str/blank? raw)))
+               (m/parse-double-str raw))]
+    (if (and n (> n 0.0))
+      (sample/expand-sample-tape base (long n))
+      base)))
+
 (defn- dispatch-trades-only! []
   (let [st     @app-state
         token  (:token st)
@@ -366,7 +376,7 @@
                    :decoder-fn    (fn [b p] (api/decode-mifid-trades b p {:currency-mode tmode}))
                    :jsonl?        true
                    :optional-404? true
-                   :sample-fn     #(sample/load-sample-trades isin mic {:currency-mode tmode})
+                   :sample-fn     #(load-studio-sample-trades isin mic {:currency-mode tmode})
                    :token         token
                    :cache-dir     cache-dir})
     (swap! app-state assoc :tx @tx-atm :trades-for-key [isin mic date token tmode])))
@@ -426,7 +436,7 @@
                      :decoder-fn    (fn [b p] (api/decode-mifid-trades b p {:currency-mode tmode}))
                      :jsonl?        true
                      :optional-404? true
-                     :sample-fn     #(sample/load-sample-trades isin mic {:currency-mode tmode})
+                     :sample-fn     #(load-studio-sample-trades isin mic {:currency-mode tmode})
                      :token         token
                      :cache-dir     cache-dir}))
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
@@ -590,7 +600,8 @@
                :tape-segment       "ALL"
                :tape-min-size      0.0
                :tape-currency-mode [:auto-dominant]
-               :tape-page          0
+               :tape-focus-idx     nil
+               :tape-scroll-to-idx nil
                :tape-status-msg    ""
                :data-source        :live
                :auto-mic-for       (when-not known? code))
@@ -1087,37 +1098,38 @@
         ccys     (tape/available-currencies tp (:tape-currency-mode st))
         {:keys [segments filtered summary]}
         (cached-tape-view tp (:tape-segment st) (:tape-min-size st))
-        pg       (tape/page-slice filtered (:tape-page st) tape-page-size)
-        ts       (surf/tape-toolbar-surface st venues segments ccys pg)
+        total    (count filtered)
+        ts       (surf/tape-toolbar-surface st venues segments ccys
+                                            {:total       total
+                                             :block-count (:block-count summary)})
         warns    (if tp (m/tape-warnings tp) [])]
 
-    ;; Tape toolbar (Venue + Segment + Currency + Min Size + O(1) Paging + Export CSV)
+    ;; Tape toolbar (Venue + Segment + Currency + Min Size + Next Block jump + Export CSV)
     (when-let [{:keys [value]}
                (ui/render-selection! (surf/control-by-id ts :tape-venue) {:width 76.0})]
       (swap! app-state assoc :selected-mic value :tape-segment "ALL"
-             :tape-currency-mode [:auto-dominant] :tape-page 0 :tape-status-msg "")
+             :tape-currency-mode [:auto-dominant] :tape-focus-idx nil
+             :tape-scroll-to-idx nil :tape-status-msg "")
       (dispatch-candles-only!)
       (dispatch-trades-only!))
     (same-line)
     (when-let [{:keys [value]}
                (ui/render-selection! (surf/control-by-id ts :tape-segment) {:width 76.0})]
-      (swap! app-state assoc :tape-segment value :tape-page 0))
+      (swap! app-state assoc :tape-segment value :tape-focus-idx nil :tape-scroll-to-idx nil))
     (same-line)
     (when-let [{:keys [value]}
                (ui/render-selection! (surf/control-by-id ts :tape-ccy) {:width 72.0})]
       (swap! app-state assoc :tape-currency-mode (surf/label->currency-mode value)
-             :tape-segment "ALL" :tape-page 0 :tape-status-msg "")
+             :tape-segment "ALL" :tape-focus-idx nil :tape-scroll-to-idx nil :tape-status-msg "")
       (dispatch-trades-only!))
     (same-line)
     (when-let [{:keys [value]}
                (ui/render-bounded-numeric! (surf/control-by-id ts :tape-min-size) {:width 120.0})]
-      (swap! app-state assoc :tape-min-size value :tape-page 0))
+      (swap! app-state assoc :tape-min-size value :tape-focus-idx nil :tape-scroll-to-idx nil))
     (same-line)
-    (when (ui/render-action! (surf/control-by-id ts :tape-prev))
-      (swap! app-state assoc :tape-page (max 0 (dec (:page pg)))))
-    (same-line)
-    (when (ui/render-action! (surf/control-by-id ts :tape-next))
-      (swap! app-state assoc :tape-page (min (dec (:total-pages pg)) (inc (:page pg)))))
+    (when (ui/render-action! (surf/control-by-id ts :tape-next-block))
+      (when-let [idx (tape/next-block-index filtered (:tape-focus-idx st) 50000.0)]
+        (swap! app-state assoc :tape-focus-idx idx :tape-scroll-to-idx idx)))
     (same-line)
     (when (ui/render-action! (surf/control-by-id ts :tape-export-csv))
       (let [isin  (selected-isin st)
@@ -1128,7 +1140,7 @@
           (let [wr (cache/write-text-file! path (second csv-r))]
             (if (r/ok? wr)
               (swap! app-state assoc :tape-status-msg
-                     (str "Exported " (count filtered) " prints to " path))
+                     (str "Exported " total " prints to " path))
               (swap! app-state assoc :tape-status-msg
                      (str "Export failed: " (get-in wr [1 :msg])))))
           (swap! app-state assoc :tape-status-msg
@@ -1141,21 +1153,24 @@
     (text-colored 0.45 0.48 0.52
                   (str "Tape: " (selected-isin st) " (" (:selected-mic st) ")"
                        "  |  Segment: " (:tape-segment st)
-                       "  |  Page " (inc (:page pg)) " / " (:total-pages pg)
-                       "  (" (if (pos? (:total pg))
-                               (str (inc (:start-idx pg)) "-" (:end-idx pg) " of " (:total pg) " prints")
-                               "0 prints")
-                       ")"))
+                       "  |  Showing " total " prints (virtualized scroll)"
+                       (when-let [fi (:tape-focus-idx st)]
+                         (str "  |  Focus row #" fi))))
     (when (seq (:tape-status-msg st))
       (same-line)
       (text-colored 0.16 0.56 0.30 (str "  |  " (:tape-status-msg st))))
 
-    (if (zero? (:total pg))
+    (if (zero? total)
       (text-wrapped 0.45 0.48 0.52
                     (str "No transaction prints on this day for " (selected-isin st)
                          " (" (:selected-mic st) "). Switch venue, lower Min Size, or pick another instrument."))
-      (let [tbl-h (max 240.0 (- (content-avail-y) 8.0))]
+      (let [tbl-h     (max 240.0 (- (content-avail-y) 8.0))
+            focus-idx (:tape-focus-idx st)
+            scroll-to (:tape-scroll-to-idx st)
+            includes  (when (and (some? focus-idx) (< (long focus-idx) total))
+                        [focus-idx])]
         (when (begin-table-ex "mifid-tape-table" 7 tbl-h)
+          (ui/table-setup-scroll-freeze! 0 1)
           (table-setup-col "UTC Time (us)" 135.0)
           (table-setup-col "Price" 110.0)
           (table-setup-col "Size" 82.0)
@@ -1164,22 +1179,33 @@
           (table-setup-col "SID" 48.0)
           (table-setup-col "Trade ID" 0.0)
           (table-headers-row)
-          (doseq [tr (:rows pg)]
-            (let [px  (double (get-in tr [:price :amount]))
-                  ccy (name (get-in tr [:price :currency]))
-                  sz  (double (:size tr))
-                  ntl (* px sz)
-                  seg (name (or (:segment-mic tr) (:mic tr)))]
-              (table-next-row)
-              (table-next-col) (text (m/epoch-sec->hms-us (:t-sec tr)))
-              (table-next-col) (text (format "{:.4f} {}" px ccy))
-              (table-next-col) (text (format "{:.0f}" sz))
-              (table-next-col) (if (>= ntl 50000.0)
-                                 (text-colored 0.72 0.44 0.08 (format "{:.2f}" ntl))
-                                 (text (format "{:.2f}" ntl)))
-              (table-next-col) (text seg)
-              (table-next-col) (text (or (:sid tr) "-"))
-              (table-next-col) (text (or (:trade-id tr) "-"))))
+          (ui/with-list-clipper!
+            {:count           total
+             :row-height      (ui/text-line-height-with-spacing)
+             :include-indices includes}
+            (fn [i]
+              (let [tr  (nth filtered i)
+                    px  (double (get-in tr [:price :amount]))
+                    ccy (name (get-in tr [:price :currency]))
+                    sz  (double (:size tr))
+                    ntl (* px sz)
+                    seg (name (or (:segment-mic tr) (:mic tr)))
+                    foc? (and (some? focus-idx) (= i (long focus-idx)))]
+                (table-next-row)
+                (when (and (some? scroll-to) (= i (long scroll-to)))
+                  (ui/set-scroll-here-y! 0.35)
+                  (swap! app-state assoc :tape-scroll-to-idx nil))
+                (table-next-col) (if foc?
+                                   (text-colored 0.14 0.52 0.78 (m/epoch-sec->hms-us (:t-sec tr)))
+                                   (text (m/epoch-sec->hms-us (:t-sec tr))))
+                (table-next-col) (text (format "{:.4f} {}" px ccy))
+                (table-next-col) (text (format "{:.0f}" sz))
+                (table-next-col) (if (>= ntl 50000.0)
+                                   (text-colored 0.72 0.44 0.08 (format "{:.2f}" ntl))
+                                   (text (format "{:.2f}" ntl)))
+                (table-next-col) (text seg)
+                (table-next-col) (text (or (:sid tr) "-"))
+                (table-next-col) (text (or (:trade-id tr) "-")))))
           (end-table))))))
 
 ;; ---------- Tab 4: Backtesting & Simulation Workbench ----------
@@ -1339,29 +1365,35 @@
 
           (separator-text (str "Simulated Trade Ledger (" (count (:trades bt-res)) " fills / "
                                (get-in bt-res [:kpis :trade-count]) " positions)"))
-          (when (begin-table-ex "trade-ledger" 6 160.0)
-            (table-setup-col "Time" 105.0)
-            (table-setup-col "Side" 54.0)
-            (table-setup-col "Qty" 82.0)
-            (table-setup-col "Fill Px" 86.0)
-            (table-setup-col "FX" 68.0)
-            (table-setup-col "Realized PnL" 0.0)
-            (table-headers-row)
-            (doseq [tr (:trades bt-res)]
-              (table-next-row)
-              (table-next-col) (text (str (long (:t-sec tr))))
-              (table-next-col) (if (= :buy (:side tr))
-                                 (text-colored 0.14 0.56 0.30 "BUY")
-                                 (text-colored 0.78 0.20 0.20 "SELL"))
-              (table-next-col) (text (format "{:.3f}" (double (:qty tr))))
-              (table-next-col) (text (format "{:.2f}" (double (:price tr))))
-              (table-next-col) (text (format "{:.4f}" (double (:fx tr))))
-              (table-next-col) (if-let [pnl (:pnl tr)]
-                                 (if (>= pnl 0.0)
-                                   (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
-                                   (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
-                                 (text "-")))
-            (end-table))))
+          (let [bt-trades (vec (or (:trades bt-res) []))]
+            (when (begin-table-ex "trade-ledger" 6 160.0)
+              (ui/table-setup-scroll-freeze! 0 1)
+              (table-setup-col "Time" 105.0)
+              (table-setup-col "Side" 54.0)
+              (table-setup-col "Qty" 82.0)
+              (table-setup-col "Fill Px" 86.0)
+              (table-setup-col "FX" 68.0)
+              (table-setup-col "Realized PnL" 0.0)
+              (table-headers-row)
+              (ui/with-list-clipper!
+                {:count      (count bt-trades)
+                 :row-height (ui/text-line-height-with-spacing)}
+                (fn [i]
+                  (let [tr (nth bt-trades i)]
+                    (table-next-row)
+                    (table-next-col) (text (str (long (:t-sec tr))))
+                    (table-next-col) (if (= :buy (:side tr))
+                                       (text-colored 0.14 0.56 0.30 "BUY")
+                                       (text-colored 0.78 0.20 0.20 "SELL"))
+                    (table-next-col) (text (format "{:.3f}" (double (:qty tr))))
+                    (table-next-col) (text (format "{:.2f}" (double (:price tr))))
+                    (table-next-col) (text (format "{:.4f}" (double (:fx tr))))
+                    (table-next-col) (if-let [pnl (:pnl tr)]
+                                       (if (>= pnl 0.0)
+                                         (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
+                                         (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
+                                       (text "-")))))
+              (end-table)))))
       (finally (end-child)))))
 
 ;; ---------- Sokol Frame Callback ----------

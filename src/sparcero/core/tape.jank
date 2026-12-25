@@ -132,3 +132,26 @@
         seen    (remove str/blank? (concat [sel-ccy exp-ccy] dropped))
         extras  (if (seq seen) seen ["EUR" "GBP" "USD"])]
     (vec (distinct (cons "Auto" extras)))))
+
+(defn next-block-index
+  "Returns the 0-based index of the next block print (price * size >= threshold)
+   strictly after `after-idx`, wrapping around to the first block print when past
+   the end, or nil if no block prints exist."
+  ([trades after-idx] (next-block-index trades after-idx 50000.0))
+  ([trades after-idx threshold]
+   (let [v   (unwrap-trades trades)
+         n   (count v)
+         th  (double (or threshold 50000.0))
+         blk? (fn [i]
+                (let [tr (nth v i)]
+                  (>= (* (double (get-in tr [:price :amount])) (double (:size tr))) th)))
+         start (if (and (some? after-idx) (>= (long after-idx) 0) (< (long after-idx) n))
+                 (inc (long after-idx))
+                 0)]
+     (when (pos? n)
+       (or (loop [i start]
+             (when (< i n)
+               (if (blk? i) i (recur (inc i)))))
+           (loop [i 0]
+             (when (< i (min start n))
+               (if (blk? i) i (recur (inc i))))))))))

@@ -347,6 +347,32 @@
                                        sample-provenance
                                        opts))))
 
+(defn expand-sample-tape
+  "Deterministically expands a non-empty :sparcero/trade-tape up to `target-count`
+   chronologically ascending microsecond prints across a full 08:00..16:30 UTC session
+   (for headless 28k-50k print clipper verification without changing default sample sizes)."
+  [tp target-count]
+  (let [n      (long (or target-count 0))
+        trades (if (m/trade-tape? tp) (m/tape-trades tp) [])
+        base-n (count trades)]
+    (if (or (<= n base-n) (zero? base-n))
+      tp
+      (let [t0     1797926400.0 ;; 2026-12-22T08:00:00Z
+            span   30600.0      ;; 8.5 hours
+            dt     (/ span (double n))
+            rows   (loop [i 0, acc (transient [])]
+                     (if (= i n)
+                       (persistent! acc)
+                       (let [src  (nth trades (mod i base-n))
+                             blk? (and (pos? i) (zero? (mod i 250)))
+                             sz   (if blk? 360.0 (min 40.0 (double (:size src))))
+                             tr   (assoc src
+                                         :t-sec (+ t0 (* (double i) dt))
+                                         :size sz
+                                         :trade-id (str "SYNTH-" i))]
+                         (recur (inc i) (conj! acc tr)))))]
+        (second (m/->trade-tape rows (m/tape-meta tp)))))))
+
 (defn raw-fx-timeseries-payload
   "Offline FX /cgi/timeseries/ fixtures mirroring live empirical wire shapes:
    - Single target EUR->GBP (includes Boxing Day 2025-12-26 FED via USD fallback)

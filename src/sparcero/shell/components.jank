@@ -25,7 +25,18 @@
                           ui.begin_disabled              begin-disabled
                           ui.end_disabled                end-disabled
                           ui.item_hovered_allow_disabled item-hovered-allow-disabled
-                          ui.item_deactivated_after_edit item-deactivated-after-edit}))
+                          ui.item_deactivated_after_edit item-deactivated-after-edit
+                          ui.begin_clipper               begin-clipper-raw
+                          ui.clipper_include_item        clipper-include-item-raw
+                          ui.clipper_include_range       clipper-include-range-raw
+                          ui.clipper_step                clipper-step-raw
+                          ui.clipper_display_start       clipper-display-start-raw
+                          ui.clipper_display_end         clipper-display-end-raw
+                          ui.end_clipper                 end-clipper-raw
+                          ui.text_line_height_with_spacing text-line-height-with-spacing-raw
+                          ui.table_setup_scroll_freeze   table-setup-scroll-freeze-raw
+                          ui.set_scroll_y                set-scroll-y-raw
+                          ui.set_scroll_here_y           set-scroll-here-y-raw}))
 
 (defn invalid-badge!
   "Renders a non-crashing diagnostic badge when a descriptor fails facade checks."
@@ -33,6 +44,57 @@
   (badge 0.85 0.35 0.12 (str "UI-ERR: " (name (or (:code err) :invalid))))
   (tooltip (pr-str err))
   nil)
+
+(defn text-line-height-with-spacing
+  "Returns ImGui::GetTextLineHeightWithSpacing() for uniform fixed-height clipped rows."
+  []
+  (double (text-line-height-with-spacing-raw)))
+
+(defn table-setup-scroll-freeze!
+  "Pins `cols` leading columns and `rows` header rows while scrolling a table."
+  [cols rows]
+  (table-setup-scroll-freeze-raw (int cols) (int rows)))
+
+(defn set-scroll-y!
+  "Sets the active scrollable container's vertical scroll offset in pixels."
+  [y]
+  (set-scroll-y-raw (double y)))
+
+(defn set-scroll-here-y!
+  "Scrolls the active container so the current cursor/row sits at `center-y-ratio` (0..1)."
+  [center-y-ratio]
+  (set-scroll-here-y-raw (double center-y-ratio)))
+
+(defn with-list-clipper!
+  "Atomic 1-resource Bracket over cljn-cosmo v0.4.3 ImGuiListClipper LIFO stack.
+   MUST be entered strictly inside an active BeginTable/BeginChild scope AFTER
+   TableHeadersRow (never bundles table/header setup inside the bracket).
+   Options map:
+     :count           finite item count (>= 0, < INT_MAX)
+     :row-height      explicit fixed row height (defaults to text-line-height-with-spacing,
+                      bypassing StepNo == 0 probe & StepNo == 1 zero-height IM_ASSERT)
+     :include-indices optional seq of 0-based row indices to keep unclipped via
+                      IncludeItemByIndex after Begin() and before the first Step()."
+  [{:keys [count row-height include-indices]} row-fn]
+  (let [n (long (or count 0))]
+    (when (pos? n)
+      (let [h (double (or row-height (text-line-height-with-spacing)))]
+        (begin-clipper-raw (int n) h)
+        (try
+          (doseq [idx include-indices]
+            (when (and (some? idx) (>= (long idx) 0) (< (long idx) n))
+              (clipper-include-item-raw (int idx))))
+          (loop []
+            (when (clipper-step-raw)
+              (let [s (int (clipper-display-start-raw))
+                    e (int (clipper-display-end-raw))]
+                (loop [i s]
+                  (when (< i e)
+                    (row-fn i)
+                    (recur (inc i)))))
+              (recur)))
+          (finally
+            (end-clipper-raw)))))))
 
 (defn nav-tab-bar!
   "Renders a vector of `kit.ui-facade/nav-tab` (:mode) descriptors.
