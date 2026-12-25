@@ -156,12 +156,16 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "70/70 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (70/70 passed)")
+        assert p.returncode == 0 and "76/76 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (76/76 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave1/ (24/24 passed)")
+
+        p = run_cli(["scenarios", "--filter", "wave2/"])
+        assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave2/ (6/6 passed)")
 
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -193,7 +197,7 @@ def main():
         assert p.returncode == 0 and "PASS" in p.stdout, p.stdout + p.stderr
         print("ok   offline backtest CLI flags desugaring")
 
-        # 1b. Wave 1 O3: CLI export (CSV & JSONL) + lossless BYO --csv / --jsonl + accumulating rejection
+        # 1b. Wave 1 O3 & Wave 2 O5: CLI export (CSV & JSONL) + lossless BYO --csv / --jsonl + accumulating rejection
         sap_csv = os.path.join(tmp, "sap.csv")
         p = run_cli(["export", "candles", "--isin", "DE0007164600", "--mic", "XETR", "--interval", "5m", "--range", "5d", "--format", "csv", "--out", sap_csv])
         assert p.returncode == 0 and os.path.exists(sap_csv), p.stdout + p.stderr
@@ -201,6 +205,17 @@ def main():
             csv_lines = [l.strip() for l in fh.readlines() if l.strip()]
         assert csv_lines[0] == "t_sec,iso_utc,o,h,l,c,v,currency,mic" and len(csv_lines) == 97, csv_lines[:3]
         print("ok   O3 export candles CSV (9-col RFC-4180 header + 96 rows)")
+
+        p_tx_csv = run_cli(["export", "transactions", "--isin", "DE0007164600", "--mic", "XETR", "--format", "csv"])
+        tx_lines = [l.strip() for l in p_tx_csv.stdout.splitlines() if l.strip()]
+        assert p_tx_csv.returncode == 0 and tx_lines[0] == "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid" and len(tx_lines) == 127 and ",XEMA," in p_tx_csv.stdout, tx_lines[:3]
+        print("ok   O5 export transactions CSV (12-col microsecond header + 126 SAP XETA/XEMA prints)")
+
+        p_azn_tx = run_cli(["export", "transactions", "--isin", "GB0009895292", "--mic", "XLON", "--format", "jsonl"])
+        azn_objs = [json.loads(l) for l in p_azn_tx.stdout.splitlines() if l.strip()]
+        assert p_azn_tx.returncode == 0 and len(azn_objs) == 54 and all(o["currency"] == "GBP" for o in azn_objs) and "dropped-series" in p_azn_tx.stderr, p_azn_tx.stdout[:200] + p_azn_tx.stderr
+        assert all(azn_objs[i]["t_sec"] <= azn_objs[i + 1]["t_sec"] for i in range(len(azn_objs) - 1)), "AZN XLON tape must be chronologically sorted"
+        print("ok   O5 export transactions JSONL on AZN XLON (string numbers coerced, sorted, GBP dominant, USD drop on stderr)")
 
         p_px = run_cli(["export", "prices", "--base", "EUR", "--format", "jsonl"])
         assert p_px.returncode == 0, p_px.stdout + p_px.stderr
@@ -259,6 +274,11 @@ def main():
         p_bund_csv = run_cli(["export", "candles", "--isin", "DE0001102580", "--format", "csv"])
         assert p_bund_csv.returncode == 0 and ",SINT" in p_bund_csv.stdout, p_bund_csv.stdout + p_bund_csv.stderr
         print("ok   M7 export candles --isin DE0001102580 without --mic auto-discovered SINT")
+
+        # O5: quiet Bund DE0001102580 transactions export succeeds gracefully with header-only CSV
+        p_bund_tx = run_cli(["export", "transactions", "--isin", "DE0001102580", "--mic", "SINT", "--format", "csv"])
+        assert p_bund_tx.returncode == 0 and p_bund_tx.stdout.strip() == "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid", p_bund_tx.stdout + p_bund_tx.stderr
+        print("ok   O5 quiet bond export transactions emits clean header-only CSV (exit 0)")
 
         p = run_cli(["prices", "--pairs", "XETR:DE0007164600,XAMS:NL0010273215,XLON:NL0010273215", "--base", "EUR", "--cache-dir", cache_dir], env=mock_env)
         assert p.returncode == 0 and "185.10 EUR" in p.stdout and "724.00 GBP (GBX)" in p.stdout, p.stdout + p.stderr

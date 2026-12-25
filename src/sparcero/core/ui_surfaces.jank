@@ -53,6 +53,7 @@
   (let [cur (:active-tab st)]
     [(facade/nav-tab :explorer "Explorer" (= cur :explorer))
      (facade/nav-tab :charts   "Charts"   (= cur :charts))
+     (facade/nav-tab :tape     "Tape"     (= cur :tape))
      (facade/nav-tab :backtest "Backtest" (= cur :backtest))]))
 
 ;; ---------- Top Bar Surface ----------
@@ -136,6 +137,52 @@
                      {:type :studio/toggle :key :show-trades?})
       (facade/toggle :charts-log-x "Log-X" (:log-x? st)
                      {:type :studio/toggle :key :log-x?})])))
+
+;; ---------- Transaction Tape Toolbar Surface (Wave 2 / O5) ----------
+
+(defn tape-toolbar-surface
+  "Structural surface for the microsecond Transaction Tape tab:
+   Venue, Segment MIC, Currency, Min Size, O(1) Paging, and CSV Export."
+  [st venues segments ccys {:keys [page total-pages total]}]
+  (let [venues'  (if (seq venues) (vec (distinct venues)) [(:selected-mic st)])
+        segs'    (if (seq segments) (vec (distinct segments)) ["ALL"])
+        ccys'    (if (seq ccys) (vec (distinct ccys)) ["Auto"])
+        mic-cur  (safe-selected venues' (:selected-mic st))
+        seg-cur  (safe-selected segs' (or (:tape-segment st) "ALL"))
+        ccy-cur  (safe-selected ccys' (currency-mode->label (or (:tape-currency-mode st) [:auto-dominant])))
+        p        (long (or page 0))
+        tp       (max 1 (long (or total-pages 1)))
+        cnt      (long (or total 0))
+        prev-act (if (pos? p)
+                   (facade/benign :tape-prev "Prev Page" {:type :studio/tape-prev-page})
+                   (facade/disabled-action :tape-prev "Prev Page" :benign
+                                           {:type :studio/tape-prev-page}
+                                           "Already on the first page of the tape."))
+        next-act (if (< (inc p) tp)
+                   (facade/benign :tape-next "Next Page" {:type :studio/tape-next-page})
+                   (facade/disabled-action :tape-next "Next Page" :benign
+                                           {:type :studio/tape-next-page}
+                                           "Already on the last page of the tape."))
+        exp-act  (if (pos? cnt)
+                   (facade/state-changing :tape-export-csv "Export Tape CSV"
+                                          {:type :studio/export-tape-csv})
+                   (facade/disabled-action :tape-export-csv "Export Tape CSV" :state-changing
+                                           {:type :studio/export-tape-csv}
+                                           "No matching transaction prints to export."))]
+    (facade/surface
+     nil
+     [(facade/selection :tape-venue "Venue" venues' mic-cur
+                        {:type :studio/select-venue})
+      (facade/selection :tape-segment "Segment" segs' seg-cur
+                        {:type :studio/select-tape-segment})
+      (facade/selection :tape-ccy "Currency" ccys' ccy-cur
+                        {:type :studio/select-tape-currency})
+      (facade/bounded-numeric :tape-min-size "Min Size"
+                              (clamp-num (or (:tape-min-size st) 0.0) 0.0 1000.0)
+                              0.0 1000.0 {:type :studio/set-tape-min-size})
+      prev-act
+      next-act
+      exp-act])))
 
 ;; ---------- Backtest Controls Surface ----------
 

@@ -255,7 +255,7 @@
         fmt-kw     (keyword (str/lower-case (or (:format opts) "csv")))
         out-path   (:out opts)]
     (when-not (contains? export/export-schemas entity-kw)
-      (eprintln! (str "Error: export entity must be one of candles, prices, trades, fx (got " (pr-str entity-str) ")"))
+      (eprintln! (str "Error: export entity must be one of candles, prices, trades, transactions, fx (got " (pr-str entity-str) ")"))
       (exit! 2))
     (when-not (contains? #{:csv :jsonl} fmt-kw)
       (eprintln! (str "Error: unsupported --format " (name fmt-kw) " (expected csv or jsonl)"))
@@ -343,25 +343,37 @@
                          #(emit-export-output! out-path % [])
                          (export/export-rows fmt-kw :prices (:rows cmp))))))
 
-        :trades
+        (:trades :transactions)
         (let [isin     (or (when (:isin opts) (m/isin-str (second (m/->isin (:isin opts)))))
                            "DE0007164600")
-              mic      (keyword (str/upper-case (or (:mic opts) "XETR")))
+              mic      (cond
+                         (:mic opts)  (keyword (str/upper-case (:mic opts)))
+                         (:isin opts) (discover-venue-mic! isin token cache-dir)
+                         :else        :XETR)
               date     (or (:date opts) "2026-12-22")
+              ccy-mode (parse-currency-mode (:currency opts))
               slot-res (fetch-slot! tx-atom cache-dir
-                                    {:slot       :export/trades
-                                     :req        (api/req-mifid-transactions {:isin isin :mic mic :date date :token token})
-                                     :decoder-fn api/decode-mifid-trades
-                                     :jsonl?     true
-                                     :sample-fn  #(sample/load-sample-trades isin mic)
-                                     :token      token})]
+                                    {:slot          :export/trades
+                                     :req           (api/req-mifid-transactions {:isin isin :mic mic :date date :token token})
+                                     :decoder-fn    (fn [b p] (api/decode-mifid-trades b p {:currency-mode ccy-mode}))
+                                     :jsonl?        true
+                                     :optional-404? true
+                                     :sample-fn     #(sample/load-sample-trades isin mic {:currency-mode ccy-mode})
+                                     :token         token})]
           (tx/shutdown! tx-atom cache-dir)
           (when-let [e (:error slot-res)]
             (eprintln! (str "Error: " e))
             (exit! 2))
-          (r/reither print-error-and-exit!
-                     #(emit-export-output! out-path % [])
-                     (export/export-rows fmt-kw :trades (get-in slot-res [:data :valid]))))
+          (let [tape     (if (m/trade-tape? (:data slot-res))
+                           (:data slot-res)
+                           (second (m/->trade-tape [])))
+                warnings (cond-> (m/tape-warnings tape)
+                           (= :not-found (:status slot-res))
+                           (conj (r/warn :no-trades-on-day
+                                         (str "No trades on " date " for " isin " on " (name mic)))))]
+            (r/reither print-error-and-exit!
+                       #(emit-export-output! out-path % warnings)
+                       (export/export-rows fmt-kw entity-kw tape))))
 
         :fx
         (let [base-ccy (keyword (str/upper-case (or (:base opts) "EUR")))
@@ -384,6 +396,7 @@
 (defn- slot-record-count [data]
   (cond
     (m/candle-series? data) (count (m/series-candles data))
+    (m/trade-tape? data)    (count (m/tape-trades data))
     (map? data)             (count (:valid data))
     :else                   0))
 

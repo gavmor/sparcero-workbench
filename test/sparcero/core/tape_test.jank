@@ -1,0 +1,128 @@
+(ns sparcero.core.tape-test
+  "Wave 2 (O5) unit & algebraic law tests for microsecond MiFID II transaction
+   tapes: XLON string-number coercion, GBX normalization, out-of-order multi-feed
+   sorting, dominant/explicit currency selection, single-pass eager analytics,
+   O(1) windowed paging, and :transactions CSV/JSONL export."
+  (:require [clojure.string :as str]
+            [sparcero.core.api :as api]
+            [sparcero.core.export :as export]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.tape :as tape]))
+
+(defn- approx= [a b]
+  (let [d (- (double a) (double b))]
+    (< (if (neg? d) (- d) d) 1e-6)))
+
+(defn run-tests [check!]
+  ;; 1. Microsecond UTC timestamp formatting
+  (check! "O5: epoch-sec->iso-utc-us preserves 6-digit microseconds"
+          "2026-12-22T17:20:00.463695Z"
+          (m/epoch-sec->iso-utc-us 1797960000.463695))
+  (check! "O5: epoch-sec->hms-us compact HH:MM:SS.uuuuuu"
+          "17:20:00.463695"
+          (m/epoch-sec->hms-us 1797960000.463695))
+
+  ;; 2. XLON string-encoded numbers + segment MIC + sid + GBX normalization
+  (let [res (m/->trade {:t-sec         "1797926453.463695"
+                        :price-amt     "13594"
+                        :currency      "GBX"
+                        :size          "25"
+                        :operating-mic "XLON"
+                        :segment-mic   "XLON"
+                        :isin          "GB0009895292"
+                        :trade-id      "1582154895067350"
+                        :sid           17})
+        tr  (second res)]
+    (check! "O5: XLON string-encoded trade decodes ok" true (r/ok? res))
+    (check! "O5: GBX trade normalizes to GBP" :GBP (get-in tr [:price :currency]))
+    (check! "O5: GBX trade price divided by 100" true (approx= 135.94 (get-in tr [:price :amount])))
+    (check! "O5: string volume coerced to 25.0" 25.0 (:size tr))
+    (check! "O5: sid coerced to string" "17" (:sid tr)))
+
+  ;; 3. AZN XLON sample tape: string numbers, out-of-order sid=18 sorted, GBP dominant, USD dropped
+  (let [azn-tape (sample/load-sample-trades "GB0009895292" :XLON)
+        trades   (m/tape-trades azn-tape)
+        ts       (mapv :t-sec trades)
+        warns    (m/tape-warnings azn-tape)
+        meta-m   (m/tape-meta azn-tape)]
+    (check! "O5: AZN XLON returns tagged :sparcero/trade-tape" true (m/trade-tape? azn-tape))
+    (check! "O5: AZN XLON selects dominant GBP (54 prints)" 54 (count trades))
+    (check! "O5: AZN XLON selected-currency is :GBP" :GBP (:selected-currency meta-m))
+    (check! "O5: AZN XLON out-of-order sid=18 prints sorted strictly ascending"
+            true (every? true? (map <= ts (rest ts))))
+    (check! "O5: AZN XLON emits :dropped-series warning for 2 USD prints"
+            true (and (= 1 (count warns))
+                      (= :dropped-series (:code (first warns)))
+                      (= :USD (get-in (first (:dropped-series meta-m)) [:currency]))
+                      (= 2 (get-in (first (:dropped-series meta-m)) [:print-count])))))
+
+  ;; 4. Explicit currency override & missing currency diagnostics on tape
+  (let [raw-azn (sample/raw-mifid-trades-payload "GB0009895292" :XLON)
+        usd-res (api/decode-mifid-trades raw-azn {:source :sample} {:currency-mode [:explicit :USD]})
+        chf-res (api/decode-mifid-trades raw-azn {:source :sample} {:currency-mode [:explicit :CHF]})]
+    (check! "O5: explicit :USD mode selects 2 minority USD prints"
+            true (and (r/ok? usd-res)
+                      (= 2 (count (m/tape-trades (second usd-res))))
+                      (= :USD (:selected-currency (m/tape-meta (second usd-res))))))
+    (check! "O5: missing explicit currency returns :empty-tape listing GBP and USD"
+            true (and (r/err? chf-res)
+                      (= :empty-tape (get-in chf-res [1 :code]))
+                      (str/includes? (get-in chf-res [1 :msg]) "GBP:54")
+                      (str/includes? (get-in chf-res [1 :msg]) "USD:2"))))
+
+  ;; 5. SAP XETR multi-segment analytics + algebraic conservation laws
+  (let [sap-tape (sample/load-sample-trades "DE0007164600" :XETR)
+        summary  (tape/summarize-tape sap-tape)
+        seg-pr   (reduce + 0 (map :prints (vals (:segments summary))))
+        seg-vol  (reduce + 0.0 (map :volume (vals (:segments summary))))
+        xema     (tape/filter-trades sap-tape {:segment-mic "XEMA"})
+        big      (tape/filter-trades sap-tape {:min-size 200.0})]
+    (check! "O5: SAP XETR print count = 126" 126 (:print-count summary))
+    (check! "O5: algebraic law: sum(segment prints) == total print-count"
+            (:print-count summary) seg-pr)
+    (check! "O5: algebraic law: sum(segment volume) == total volume"
+            true (approx= (:total-volume summary) seg-vol))
+    (check! "O5: algebraic law: VWAP == total-notional / total-volume"
+            true (approx= (:vwap summary) (/ (:total-notional summary) (:total-volume summary))))
+    (check! "O5: SAP XETR exposes both XETA and XEMA segments"
+            ["ALL" "XEMA" "XETA"] (tape/available-segments sap-tape))
+    (check! "O5: segment filter XEMA returns only XEMA prints"
+            true (and (pos? (count xema)) (every? #(= :XEMA (:segment-mic %)) xema)))
+    (check! "O5: min-size filter returns only prints >= 200 shares"
+            true (and (pos? (count big)) (every? #(>= (:size %) 200.0) big))))
+
+  ;; 6. Quiet bond day (Bund DE0001102580 SINT) empty tape is valid and safe
+  (let [bund-tape (sample/load-sample-trades "DE0001102580" :SINT)
+        summary   (tape/summarize-tape bund-tape)]
+    (check! "O5: Bund empty tape is valid :sparcero/trade-tape"
+            true (and (m/trade-tape? bund-tape) (empty? (m/tape-trades bund-tape))))
+    (check! "O5: empty tape summarizes cleanly with nil vwap"
+            true (and (zero? (:print-count summary)) (nil? (:vwap summary)))))
+
+  ;; 7. O(1) subvec windowed paging invariants
+  (let [sap-trades (m/tape-trades (sample/load-sample-trades "DE0007164600" :XETR))
+        p0         (tape/page-slice sap-trades 0 50)
+        p2         (tape/page-slice sap-trades 2 50)
+        p-over     (tape/page-slice sap-trades 99 50)]
+    (check! "O5: 126 prints / 50 per page -> 3 pages" 3 (:total-pages p0))
+    (check! "O5: page 0 has 50 rows [0..50)" true (and (= 50 (count (:rows p0))) (= 0 (:start-idx p0)) (= 50 (:end-idx p0))))
+    (check! "O5: page 2 has remaining 26 rows [100..126)" true (and (= 26 (count (:rows p2))) (= 100 (:start-idx p2)) (= 126 (:end-idx p2))))
+    (check! "O5: out-of-range page clamps to last page" 2 (:page p-over)))
+
+  ;; 8. :transactions CSV & JSONL export
+  (let [sap-tape (sample/load-sample-trades "DE0007164600" :XETR)
+        [ec csv] (export/export-rows :csv :transactions sap-tape)
+        [ej jsl] (export/export-rows :jsonl :transactions sap-tape)
+        csv-lns  (when (= :ok ec) (str/split-lines csv))
+        jsl-lns  (when (= :ok ej) (str/split-lines jsl))]
+    (check! "O5: export :csv :transactions header has 12 microsecond columns"
+            "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid"
+            (first csv-lns))
+    (check! "O5: export :csv :transactions emits header + 126 rows" 127 (count csv-lns))
+    (check! "O5: export :jsonl :transactions emits 126 lines with segment_mic"
+            true (and (= :ok ej)
+                      (= 126 (count jsl-lns))
+                      (str/includes? (first jsl-lns) "\"iso_utc_us\":")
+                      (str/includes? (first jsl-lns) "\"segment_mic\":\"XETA\"")))))

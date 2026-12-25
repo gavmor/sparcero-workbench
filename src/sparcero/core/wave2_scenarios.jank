@@ -1,0 +1,95 @@
+(ns sparcero.core.wave2-scenarios
+  "Wave 2 (O5) executable acceptance scenarios for full-day microsecond MiFID II
+   transaction tapes, wired into the single-sourced `kit.scenarios` catalog."
+  (:require [clojure.string :as str]
+            [sparcero.core.export :as export]
+            [sparcero.core.model :as m]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.tape :as tape]))
+
+(defn build-catalog
+  [{:keys [ingest transport]}]
+  [{:name "wave2/o5-xlon-string-numbers-sorted-and-dominant-currency"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-trades
+            :raw  (sample/raw-mifid-trades-payload "GB0009895292" :XLON)}]
+    :expect (fn [s]
+              (let [tp (:trades s)
+                    ts (mapv :t-sec (m/tape-trades tp))
+                    ws (m/tape-warnings tp)]
+                (and (m/trade-tape? tp)
+                     (= 54 (count ts))
+                     (= :GBP (:selected-currency (m/tape-meta tp)))
+                     (every? true? (map <= ts (rest ts)))
+                     (= :dropped-series (:code (first ws))))))}
+
+   {:name "wave2/o5-explicit-currency-override-on-tape"
+    :context :ingest
+    :init ingest
+    :cmds [{:type          :ingest/mifid-trades
+            :currency-mode [:explicit :USD]
+            :raw           (sample/raw-mifid-trades-payload "GB0009895292" :XLON)}]
+    :expect (fn [s]
+              (let [tp (:trades s)]
+                (and (m/trade-tape? tp)
+                     (= 2 (count (m/tape-trades tp)))
+                     (= :USD (:selected-currency (m/tape-meta tp))))))}
+
+   {:name "wave2/o5-sap-multi-segment-xeta-xema-analytics-conservation"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-trades
+            :raw  (sample/raw-mifid-trades-payload "DE0007164600" :XETR)}]
+    :expect (fn [s]
+              (let [tp   (:trades s)
+                    sum  (tape/summarize-tape tp)
+                    xema (tape/filter-trades tp {:segment-mic "XEMA"})]
+                (and (= 126 (:print-count sum))
+                     (= ["ALL" "XEMA" "XETA"] (tape/available-segments tp))
+                     (pos? (count xema))
+                     (every? #(= :XEMA (:segment-mic %)) xema)
+                     (let [d (- (double (:vwap sum)) (/ (double (:total-notional sum)) (double (:total-volume sum))))]
+                       (< (if (neg? d) (- d) d) 1e-6)))))}
+
+   {:name "wave2/o5-windowed-pagination-o1-subvec"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-trades
+            :raw  (sample/raw-mifid-trades-payload "DE0007164600" :XETR)}]
+    :expect (fn [s]
+              (let [trades (m/tape-trades (:trades s))
+                    p0     (tape/page-slice trades 0 50)
+                    p2     (tape/page-slice trades 2 50)]
+                (and (= 3 (:total-pages p0))
+                     (= 50 (count (:rows p0)))
+                     (= 26 (count (:rows p2))))))}
+
+   {:name "wave2/o5-export-transactions-csv-and-jsonl-microsecond"
+    :context :ingest
+    :init ingest
+    :cmds [{:type :ingest/mifid-trades
+            :raw  (sample/raw-mifid-trades-payload "DE0007164600" :XETR)}]
+    :expect (fn [s]
+              (let [[ec csv] (export/export-rows :csv :transactions (:trades s))
+                    [ej jsl] (export/export-rows :jsonl :transactions (:trades s))]
+                (and (= :ok ec)
+                     (= :ok ej)
+                     (str/starts-with? csv "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid\n")
+                     (str/includes? jsl "\"segment_mic\":\"XEMA\""))))}
+
+   {:name "wave2/o5-quiet-bond-404-tape-never-flashes-net-error"
+    :context :transport
+    :init transport
+    :cmds [{:type :tx/set-token :token "live-token"}
+           {:type          :tx/dispatch
+            :slot          :trades
+            :optional-404? true
+            :req           {:service :mifid :method :get
+                            :url "https://mifid.sparcero.com/api/1.0/cgi/transactions/"
+                            :query {"isin" "DE0001102580" "operatingVenue" "SINT" "date" "2026-12-22"}}}
+           {:type :tx/started :slot :trades :handle 1}
+           {:type :tx/poll :slot :trades :handle 1 :outcome :complete :status 404 :headers {} :parsed-body nil :byte-count 28}]
+    :expect (fn [s]
+              (and (= :not-found (get-in s [:tx :slots :trades :status]))
+                   (nil? (get-in s [:tx :slots :trades :error]))))}])

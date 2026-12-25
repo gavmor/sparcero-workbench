@@ -1,0 +1,134 @@
+(ns sparcero.core.tape
+  "Pure Wave 2 (O5) microsecond transaction-tape analytics, filtering, and O(1)
+   windowed paging. Uses single-pass eager reductions/transducers throughout
+   (zero lazy sequence head retention on 28k-50k print full-day tapes)."
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]))
+
+(defn- unwrap-trades [tape-or-trades]
+  (if (m/trade-tape? tape-or-trades)
+    (m/tape-trades tape-or-trades)
+    (vec (or tape-or-trades []))))
+
+(defn summarize-tape
+  "Single-pass eager reduction over a :sparcero/trade-tape (or trade vector).
+   Computes print count, total volume, turnover/notional, session VWAP,
+   price bounds, block-print count (>= block-notional), and per-segment MIC
+   breakdowns (e.g. XETA lit vs XEMA midpoint)."
+  ([tape-or-trades] (summarize-tape tape-or-trades {}))
+  ([tape-or-trades {:keys [block-notional] :or {block-notional 50000.0}}]
+   (let [trades (unwrap-trades tape-or-trades)
+         blk-th (double block-notional)]
+     (if (empty? trades)
+       {:print-count     0
+        :total-volume    0.0
+        :total-notional  0.0
+        :vwap            nil
+        :min-price       nil
+        :max-price       nil
+        :first-price     nil
+        :last-price      nil
+        :currency        (when (m/trade-tape? tape-or-trades)
+                           (:selected-currency (m/tape-meta tape-or-trades)))
+        :segments        {}
+        :block-count     0
+        :block-threshold blk-th}
+       (let [first-t (first trades)
+             ccy     (get-in first-t [:price :currency])
+             acc     (reduce
+                      (fn [{:keys [n vol notional min-p max-p last-p segs blocks]} tr]
+                        (let [px   (double (get-in tr [:price :amount]))
+                              sz   (double (:size tr))
+                              notl (* px sz)
+                              seg  (or (:segment-mic tr) (:mic tr) :UNKNOWN)
+                              cur  (get segs seg {:prints 0 :volume 0.0 :notional 0.0})
+                              seg' {:prints   (inc (:prints cur))
+                                    :volume   (+ (:volume cur) sz)
+                                    :notional (+ (:notional cur) notl)}]
+                          {:n        (inc n)
+                           :vol      (+ vol sz)
+                           :notional (+ notional notl)
+                           :min-p    (if (or (nil? min-p) (< px min-p)) px min-p)
+                           :max-p    (if (or (nil? max-p) (> px max-p)) px max-p)
+                           :last-p   px
+                           :segs     (assoc segs seg seg')
+                           :blocks   (if (>= notl blk-th) (inc blocks) blocks)}))
+                      {:n 0 :vol 0.0 :notional 0.0 :min-p nil :max-p nil
+                       :last-p nil :segs {} :blocks 0}
+                      trades)
+             vwap    (when (pos? (:vol acc))
+                       (/ (:notional acc) (:vol acc)))]
+         {:print-count     (:n acc)
+          :total-volume    (:vol acc)
+          :total-notional  (:notional acc)
+          :vwap            vwap
+          :min-price       (:min-p acc)
+          :max-price       (:max-p acc)
+          :first-price     (double (get-in first-t [:price :amount]))
+          :last-price      (:last-p acc)
+          :currency        ccy
+          :segments        (:segs acc)
+          :block-count     (:blocks acc)
+          :block-threshold blk-th})))))
+
+(defn filter-trades
+  "Single-pass eager filter over trade prints by optional :segment-mic (\"ALL\"
+   or nil = all segments) and :min-size (minimum share volume >= threshold)."
+  [tape-or-trades {:keys [segment-mic min-size]}]
+  (let [trades  (unwrap-trades tape-or-trades)
+        seg-kw  (when (and (some? segment-mic)
+                           (not= segment-mic :ALL)
+                           (not= (str/upper-case (name segment-mic)) "ALL"))
+                  (keyword (str/upper-case (name segment-mic))))
+        min-sz  (double (or min-size 0.0))]
+    (if (and (nil? seg-kw) (<= min-sz 0.0))
+      trades
+      (into []
+            (filter (fn [tr]
+                      (and (or (nil? seg-kw)
+                               (= seg-kw (or (:segment-mic tr) (:mic tr))))
+                           (>= (double (:size tr)) min-sz))))
+            trades))))
+
+(defn page-slice
+  "O(1) subvec window for 60Hz virtualized table rendering over 28k-50k+ prints.
+   Clamps `page` into [0, max(0, total-pages - 1)]."
+  [trades page page-size]
+  (let [v           (if (vector? trades) trades (vec trades))
+        total       (count v)
+        ps          (max 1 (long (or page-size 100)))
+        total-pages (max 1 (quot (+ total (dec ps)) ps))
+        p           (max 0 (min (dec total-pages) (long (or page 0))))
+        start-idx   (* p ps)
+        end-idx     (min total (+ start-idx ps))]
+    {:rows        (if (zero? total) [] (subvec v start-idx end-idx))
+     :page        p
+     :page-size   ps
+     :total-pages total-pages
+     :total       total
+     :start-idx   start-idx
+     :end-idx     end-idx}))
+
+(defn available-segments
+  "Returns [\"ALL\" ...] sorted distinct segment MIC labels present in `tape-or-trades`."
+  [tape-or-trades]
+  (let [trades (unwrap-trades tape-or-trades)
+        segs   (reduce (fn [acc tr]
+                         (if-let [s (or (:segment-mic tr) (:mic tr))]
+                           (conj acc (name s))
+                           acc))
+                       #{}
+                       trades)]
+    (vec (cons "ALL" (sort segs)))))
+
+(defn available-currencies
+  "Returns [\"Auto\" ...] distinct currencies observed on the tape."
+  [tape currency-mode]
+  (let [meta-m  (when (m/trade-tape? tape) (m/tape-meta tape))
+        sel-ccy (when-let [c (:selected-currency meta-m)] (name c))
+        dropped (map (comp name :currency) (or (:dropped-series meta-m) []))
+        exp-ccy (when (= :explicit (first currency-mode))
+                  (name (second currency-mode)))
+        seen    (remove str/blank? (concat [sel-ccy exp-ccy] dropped))
+        extras  (if (seq seen) seen ["EUR" "GBP" "USD"])]
+    (vec (distinct (cons "Auto" extras)))))

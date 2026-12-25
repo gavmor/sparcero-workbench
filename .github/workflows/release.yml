@@ -162,11 +162,12 @@ jobs:
         run: |
           chmod +x target/sparcero-cli.com target/sparcero-studio.com
           sh -c './target/sparcero-cli.com scenarios' | tee /tmp/sc.out
-          grep -q "70/70 passed" /tmp/sc.out
+          grep -q "76/76 passed" /tmp/sc.out
           sh -c './target/sparcero-cli.com resolve DE0007164600' | grep -q "SAP SE"
           sh -c './target/sparcero-cli.com prices --base EUR' | grep -q "GBX"
           sh -c './target/sparcero-cli.com prices --isins DE0001102580 --base EUR' | grep -q "SINT"
           sh -c './target/sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc,o,h,l,c,v,currency,mic"
+          sh -c './target/sparcero-cli.com export transactions --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid"
           sh -c './target/sparcero-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
           KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/sparcero-studio.com | tee /tmp/gui.out
           grep -qE "gui: [0-9]+ frames" /tmp/gui.out
@@ -189,7 +190,7 @@ jobs:
         run: |
           $sc = & .\target\sparcero-cli.com scenarios
           $sc
-          if (($sc -join "`n") -notmatch "70/70 passed") { throw "scenarios failed" }
+          if (($sc -join "`n") -notmatch "76/76 passed") { throw "scenarios failed" }
           $res = & .\target\sparcero-cli.com resolve DE0007164600
           $res
           if (($res -join "`n") -notmatch "SAP SE") { throw "resolve failed" }
@@ -201,6 +202,8 @@ jobs:
           if (($bund -join "`n") -notmatch "SINT") { throw "bund prices failed" }
           $csv = & .\target\sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv
           if (($csv | Select-Object -First 1) -notmatch "t_sec,iso_utc,o,h,l,c,v,currency,mic") { throw "export csv failed" }
+          $tx = & .\target\sparcero-cli.com export transactions --isin DE0007164600 --mic XETR --format csv
+          if (($tx | Select-Object -First 1) -notmatch "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid") { throw "export transactions failed" }
           $bt = & .\target\sparcero-cli.com backtest --strategy sma --fast 4 --slow 12
           $bt
           if (($bt -join "`n") -notmatch "PASS") { throw "backtest failed" }

@@ -1,6 +1,7 @@
 (ns sparcero.core.sample-data
   (:include "cmath")
   (:require [sparcero.core.api :as api]
+            [sparcero.core.model :as m]
             [sparcero.core.result :as r]))
 
 ;; Realistic raw Sparcero-shaped wire fixtures.
@@ -187,39 +188,124 @@
                          "candles"        (synth-candle-rows 137.40 (- sample-as-of (* 3.0 step)) step 3 9.2)}))}))
 
 (defn raw-mifid-trades-payload
-  "Synthesizes realistic microsecond-timestamped MiFID II trades near the latest candles."
+  "Synthesizes realistic microsecond-timestamped MiFID II /cgi/transactions/ rows:
+   - SAP (DE0007164600 XETR): 126 prints across XETA (lit) and XEMA (midpoint)
+     segments, including institutional block prints, exercising O(1) pagination.
+   - AZN (GB0009895292 XLON): mirrors live XLON wire quirks — string-encoded
+     numeric fields, GBP + 2 minority USD prints, and out-of-order sid=18 prints.
+   - Bund (DE0001102580): empty [] mirroring live 404 'No trades on this day'."
   [isin mic]
-  (let [payload (raw-mifid-candles-payload isin mic "5m")
-        s0      (first (get payload "series"))
-        ccy     (get s0 "currency")
-        bars    (take-last 18 (get s0 "candles"))]
-    (vec
-     (mapcat
-      (fn [idx [t o h l c _ _]]
-        (let [mid (/ (+ o c) 2.0)]
-          [{"tradeId"         (str "00011365" idx "01")
-            "operatingVenue"  (name mic)
+  (cond
+    (= isin "DE0001102580")
+    []
+
+    (= isin "GB0009895292")
+    (let [payload (raw-mifid-candles-payload isin mic "5m")
+          s0      (first (get payload "series"))
+          bars    (take-last 18 (get s0 "candles"))
+          gbp-rows
+          (vec
+           (mapcat
+            (fn [idx [t o _h _l c _v _tr]]
+              (let [op  (/ (double o) 100.0)
+                    cp  (/ (double c) 100.0)
+                    mid (/ (+ op cp) 2.0)]
+                ;; Intentionally put sid=18 slightly earlier than sid=17 to mirror
+                ;; real LSE out-of-order multi-feed merges verified in live audit.
+                [{"tradeId"         (str "1582154895" idx "01")
+                  "venue"           "XLON"
+                  "operatingVenue"  "XLON"
+                  "isin"            isin
+                  "currency"        "GBP"
+                  "price"           (format "{:.2f}" op)
+                  "volume"          (str (+ 25 (* 15 (mod idx 5))))
+                  "tradingDateTime" (format "{:.6f}" (+ (double t) 120.463695))
+                  "sid"             17}
+                 {"tradeId"         (str "5845046755" idx "02")
+                  "venue"           "XLON"
+                  "operatingVenue"  "XLON"
+                  "isin"            isin
+                  "currency"        "GBP"
+                  "price"           (format "{:.4f}" mid)
+                  "volume"          (str (if (zero? (mod idx 6)) 450 (+ 14 (* 9 (mod idx 4)))))
+                  "tradingDateTime" (format "{:.6f}" (+ (double t) 45.120000))
+                  "sid"             18}
+                 {"tradeId"         (str "1582154895" idx "03")
+                  "venue"           "XLON"
+                  "operatingVenue"  "XLON"
+                  "isin"            isin
+                  "currency"        "GBP"
+                  "price"           (format "{:.2f}" cp)
+                  "volume"          (str (+ 18 (* 6 (mod (+ idx 1) 5))))
+                  "tradingDateTime" (format "{:.6f}" (+ (double t) 245.881204))
+                  "sid"             17}]))
+            (range)
+            bars))
+          usd-rows
+          [{"tradeId"         "15821548999901"
+            "venue"           "XLON"
+            "operatingVenue"  "XLON"
             "isin"            isin
-            "currency"        ccy
-            "price"           o
-            "volume"          (+ 12 (* 7 (mod idx 5)))
-            "tradingDateTime" (+ t 12.008737)}
-           {"tradeId"         (str "00011365" idx "02")
-            "operatingVenue"  (name mic)
+            "currency"        "USD"
+            "price"           "171.50"
+            "volume"          "10"
+            "tradingDateTime" "1797926500.112233"
+            "sid"             17}
+           {"tradeId"         "15821548999902"
+            "venue"           "XLON"
+            "operatingVenue"  "XLON"
             "isin"            isin
-            "currency"        ccy
-            "price"           mid
-            "volume"          (+ 25 (* 11 (mod (+ idx 2) 6)))
-            "tradingDateTime" (+ t 145.412901)}
-           {"tradeId"         (str "00011365" idx "03")
-            "operatingVenue"  (name mic)
-            "isin"            isin
-            "currency"        ccy
-            "price"           c
-            "volume"          (+ 8 (* 5 (mod (+ idx 1) 4)))
-            "tradingDateTime" (+ t 289.991204)}]))
-      (range)
-      bars))))
+            "currency"        "USD"
+            "price"           "171.65"
+            "volume"          "15"
+            "tradingDateTime" "1797926800.445566"
+            "sid"             17}]]
+      (into gbp-rows usd-rows))
+
+    :else
+    (let [payload (raw-mifid-candles-payload isin mic "5m")
+          s0      (first (get payload "series"))
+          ccy     (or (get s0 "currency") "EUR")
+          bars    (take-last 42 (get s0 "candles"))
+          op-mic  (name mic)
+          lit-seg (if (= op-mic "XETR") "XETA" op-mic)
+          mid-seg (if (= op-mic "XETR") "XEMA" op-mic)]
+      (vec
+       (mapcat
+        (fn [idx [t o _h _l c _v _tr]]
+          (let [op   (double o)
+                cp   (double c)
+                mid  (/ (+ op cp) 2.0)
+                blk? (zero? (mod idx 7))]
+            [{"tradeId"         (str "1000000000000025050770" idx "01")
+              "venue"           lit-seg
+              "operatingVenue"  op-mic
+              "isin"            isin
+              "currency"        ccy
+              "price"           op
+              "volume"          (if blk? 340 (+ 12 (* 7 (mod idx 5))))
+              "tradingDateTime" (+ (double t) 12.008737)
+              "sid"             "10"}
+             {"tradeId"         (str "1000000000000025050770" idx "02")
+              "venue"           (if (zero? (mod idx 3)) mid-seg lit-seg)
+              "operatingVenue"  op-mic
+              "isin"            isin
+              "currency"        ccy
+              "price"           mid
+              "volume"          (+ 25 (* 11 (mod (+ idx 2) 6)))
+              "tradingDateTime" (+ (double t) 145.412901)
+              "sid"             "10"}
+             {"tradeId"         (str "1000000000000025050770" idx "03")
+              "venue"           lit-seg
+              "operatingVenue"  op-mic
+              "isin"            isin
+              "currency"        ccy
+              "price"           cp
+              "volume"          (+ 8 (* 5 (mod (+ idx 1) 4)))
+              "tradingDateTime" (+ (double t) 289.991204)
+              "sid"             "10"}]))
+        (range)
+        bars)))))
 
 ;; ---------- Validated Sample Loaders (always pass through core.api decoders!) ----------
 
@@ -252,8 +338,11 @@
                                         sample-provenance
                                         opts))))
 
-(defn load-sample-trades [isin mic]
-  (r/reither (constantly {:valid [] :errors []})
-             identity
-             (api/decode-mifid-trades (raw-mifid-trades-payload isin mic)
-                                      sample-provenance)))
+(defn load-sample-trades
+  ([isin mic] (load-sample-trades isin mic {}))
+  ([isin mic opts]
+   (r/reither (fn [_e] (second (m/->trade-tape [])))
+              identity
+              (api/decode-mifid-trades (raw-mifid-trades-payload isin mic)
+                                       sample-provenance
+                                       opts))))

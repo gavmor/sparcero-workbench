@@ -16,7 +16,8 @@
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.venue :as venue]
-            [sparcero.core.wave1-scenarios :as wave1]))
+            [sparcero.core.wave1-scenarios :as wave1]
+            [sparcero.core.wave2-scenarios :as wave2]))
 
 ;; ---------- Shared Environment ----------
 
@@ -70,14 +71,15 @@
           cached (when (:use-cache? cmd) (get-in state [:cache slot]))
           [tx' fx] (sm/step-transport
                     (:tx state)
-                    [:dispatch {:slot       slot
-                                :req        req
-                                :decoder-fn (:decoder-fn cmd)
-                                :sample-fn  (:sample-fn cmd)
-                                :jsonl?     (boolean (:jsonl? cmd))
-                                :cached     cached
-                                :token      (:token state)
-                                :now-sec    (:now-sec state)}])]
+                    [:dispatch {:slot          slot
+                                :req           req
+                                :decoder-fn    (:decoder-fn cmd)
+                                :sample-fn     (:sample-fn cmd)
+                                :jsonl?        (boolean (:jsonl? cmd))
+                                :optional-404? (boolean (:optional-404? cmd))
+                                :cached        cached
+                                :token         (:token state)
+                                :now-sec       (:now-sec state)}])]
       [:valid (-> state
                   (assoc :tx tx')
                   (assoc-in [:requests slot] req)
@@ -307,9 +309,12 @@
 
     :ingest/mifid-trades
     (r->step "ingest"
-             (api/decode-mifid-trades (:raw cmd) (:provenance env))
-             (fn [batch]
-               (assoc state :trades batch)))
+             (api/decode-mifid-trades
+              (:raw cmd)
+              (:provenance env)
+              {:currency-mode (or (:currency-mode cmd) [:auto-dominant])})
+             (fn [tape]
+               (assoc state :trades tape)))
 
     :ingest/iex-midquotes
     (r->step "ingest"
@@ -862,7 +867,8 @@
                      (= 1 (count (get-in s [:mifid-batch :valid])))
                      (= 1 (count (get-in s [:mifid-batch :errors])))
                      (= :unknown-currency (get-in s [:mifid-batch :errors 0 :code]))
-                     (= 54 (count (get-in s [:trades :valid]))))))}
+                     (m/trade-tape? (:trades s))
+                     (= 126 (count (m/tape-trades (:trades s)))))))}
 
    {:name "ingest/iex-midquotes-and-jsonl-daily-stream"
     :context :ingest
@@ -907,8 +913,12 @@
                         :transport  transport-init
                         :market     market-init}))
 
+(def wave2-catalog
+  (wave2/build-catalog {:ingest    ingest-init
+                        :transport transport-init}))
+
 (def catalog
-  (vec (concat core-catalog pod-catalog wave1-catalog)))
+  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog)))
 
 ;; ---------- Runners ----------
 

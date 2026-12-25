@@ -126,6 +126,29 @@
         [y m d]   (civil-from-days days)]
     (format "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z" y m d hh mm ss)))
 
+(defn epoch-sec->iso-utc-us
+  "Pure UTC Unix-seconds -> \"YYYY-MM-DDTHH:MM:SS.uuuuuuZ\" preserving microsecond precision."
+  [t-sec]
+  (let [t         (double t-sec)
+        sec-floor (long (cpp/floor t))
+        frac-us   (long (cpp/llround (* (- t (double sec-floor)) 1000000.0)))
+        [s us]    (if (>= frac-us 1000000)
+                    [(inc sec-floor) (- frac-us 1000000)]
+                    [sec-floor (max 0 frac-us)])
+        days      (long (cpp/floor (/ (double s) 86400.0)))
+        rem-sec   (- s (* days 86400))
+        hh        (quot rem-sec 3600)
+        mm        (quot (rem rem-sec 3600) 60)
+        ss        (rem rem-sec 60)
+        [y m d]   (civil-from-days days)]
+    (format "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:06d}Z" y m d hh mm ss us)))
+
+(defn epoch-sec->hms-us
+  "Compact UTC \"HH:MM:SS.uuuuuu\" for high-density tape tables."
+  [t-sec]
+  (let [iso (epoch-sec->iso-utc-us t-sec)]
+    (subs iso 11 26)))
+
 (defn iso->epoch-sec
   "Pure UTC ISO-8601 date/timestamp parser (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[Z]).
    Returns finite Unix seconds double or nil."
@@ -265,21 +288,80 @@
 ;; ---------- Trades, Quotes, FX ----------
 
 (defn ->trade
-  "Constructs a canonical microsecond-timestamped MiFID II trade print."
-  [{:keys [t-sec price-amt currency size mic isin trade-id]}]
-  (cond
-    (not (and (finite-num? t-sec) (finite-num? size) (>= (double size) 0.0)))
-    (r/err :invalid-trade :trade "Non-finite timestamp or negative size")
+  "Constructs a canonical microsecond-timestamped MiFID II trade print.
+   Coerces string-encoded numbers (e.g. XLON wire format) at the trust boundary
+   and preserves both operating MIC (:operating-mic / :mic) and segment MIC
+   (:segment-mic, e.g. XETA vs XEMA) plus feed source ID (:sid)."
+  [{:keys [t-sec price-amt currency size mic operating-mic segment-mic isin trade-id sid]}]
+  (let [t-val  (parse-double-str t-sec)
+        p-val  (parse-double-str price-amt)
+        sz-val (parse-double-str size)
+        op-raw (or operating-mic mic)
+        sg-raw (or segment-mic mic operating-mic)
+        kw-mic (fn [v]
+                 (cond
+                   (keyword? v) (keyword (str/upper-case (name v)))
+                   (and (string? v) (not (str/blank? v))) (keyword (str/upper-case (str/trim v)))
+                   :else :UNKNOWN))]
+    (cond
+      (not (and (finite-num? t-val) (finite-num? sz-val) (>= (double sz-val) 0.0)))
+      (r/err :invalid-trade :trade "Non-finite timestamp or negative size")
 
-    :else
-    (r/rmap (->money price-amt currency)
-            (fn [p]
-              {:t-sec    (double t-sec)
-               :price    p
-               :size     (double size)
-               :mic      (if (keyword? mic) mic (keyword (str mic)))
-               :isin     isin
-               :trade-id (str trade-id)}))))
+      :else
+      (r/rmap (->money p-val currency)
+              (fn [p]
+                (let [op-kw (kw-mic op-raw)
+                      sg-kw (kw-mic sg-raw)]
+                  {:t-sec         (double t-val)
+                   :price         p
+                   :size          (double sz-val)
+                   :mic           op-kw
+                   :operating-mic op-kw
+                   :segment-mic   sg-kw
+                   :isin          isin
+                   :trade-id      (str trade-id)
+                   :sid           (when (some? sid) (str sid))}))))))
+
+(defn trade-tape?
+  "True when `x` is a validated tagged [:sparcero/trade-tape {:trades [...] :meta {...}}]."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :sparcero/trade-tape (first x))
+       (map? (second x))
+       (vector? (:trades (second x)))))
+
+(defn ->trade-tape
+  "Smart constructor: guarantees ascending-sorted (:t-sec) validated trade prints
+   wrapped in [:sparcero/trade-tape {:trades [...] :meta {...}}]. Empty tapes are
+   valid (e.g. quiet bond days with zero prints)."
+  ([trades] (->trade-tape trades {}))
+  ([trades meta-map]
+   (let [v        (if (vector? trades) trades (vec trades))
+         sorted   (vec (sort-by :t-sec v))
+         warnings (vec (or (:warnings meta-map) []))]
+     (r/ok [:sparcero/trade-tape
+            {:trades sorted
+             :meta   (assoc (or meta-map {}) :warnings warnings)}]))))
+
+(defn tape-trades
+  "Extracts the chronologically sorted trade vector from a :sparcero/trade-tape."
+  [tape]
+  (when-not (trade-tape? tape)
+    (throw "Expected validated :sparcero/trade-tape"))
+  (:trades (second tape)))
+
+(defn tape-meta
+  "Extracts the metadata map from a :sparcero/trade-tape."
+  [tape]
+  (when-not (trade-tape? tape)
+    (throw "Expected validated :sparcero/trade-tape"))
+  (:meta (second tape)))
+
+(defn tape-warnings
+  "Extracts the monoidal :warnings vector from a :sparcero/trade-tape."
+  [tape]
+  (vec (or (:warnings (tape-meta tape)) [])))
 
 (defn ->quote
   "Constructs a canonical Quote. Leaves :daily-pct nil whenever :pcp is absent

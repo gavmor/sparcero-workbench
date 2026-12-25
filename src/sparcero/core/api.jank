@@ -361,19 +361,78 @@
 ;; 3. MiFID II intraday trade prints (JSON array or JSONL rows)
 ;; Wire shape: [{"tradeId":"...","operatingVenue":"XAMS","volume":9,"price":836.8,"currency":"EUR","isin":"...","tradingDateTime":1760425260.008737}]
 (defn decode-mifid-trades
-  [rows _prov]
-  (if-not (sequential? rows)
-    (r/err :invalid-payload :mifid "Expected sequence of trade prints")
-    (r/ok (r/decode-batch
-           (fn [raw]
-             (m/->trade {:t-sec     (g raw "tradingDateTime")
-                         :price-amt (g raw "price")
-                         :currency  (g raw "currency")
-                         :size      (g raw "volume")
-                         :mic       (or (g raw "operatingVenue") (g raw "venue"))
-                         :isin      (g raw "isin")
-                         :trade-id  (g raw "tradeId")}))
-           rows))))
+  "Decodes /cgi/transactions/ JSONL rows in a single eager pass (zero lazy head
+   retention on 28k-50k print tapes). Normalizes GBX->GBP and string-encoded
+   numbers (XLON) at ingress, applies explicit `:currency-mode`
+   ([:auto-dominant] default or [:explicit ccy]), emits monoidal `:dropped-series`
+   warnings when minority currencies are excluded, and sorts ascending by :t-sec
+   into a tagged `:sparcero/trade-tape`."
+  ([rows prov] (decode-mifid-trades rows prov {}))
+  ([rows _prov opts]
+   (if-not (sequential? rows)
+     (r/err :invalid-payload :mifid "Expected sequence of trade prints")
+     (let [mode    (or (:currency-mode opts) [:auto-dominant])
+           acc     (reduce
+                    (fn [{:keys [by-ccy errors total]} raw]
+                      (let [res (m/->trade {:t-sec         (g raw "tradingDateTime")
+                                            :price-amt     (g raw "price")
+                                            :currency      (g raw "currency")
+                                            :size          (g raw "volume")
+                                            :operating-mic (or (g raw "operatingVenue") (g raw "venue"))
+                                            :segment-mic   (or (g raw "venue") (g raw "operatingVenue"))
+                                            :isin          (g raw "isin")
+                                            :trade-id      (g raw "tradeId")
+                                            :sid           (g raw "sid")})]
+                        (if (r/ok? res)
+                          (let [tr  (second res)
+                                ccy (get-in tr [:price :currency])]
+                            {:by-ccy (update by-ccy ccy (fnil conj []) tr)
+                             :errors errors
+                             :total  (inc total)})
+                          {:by-ccy by-ccy
+                           :errors (conj errors (second res))
+                           :total  (inc total)})))
+                    {:by-ccy {} :errors [] :total 0}
+                    rows)
+           by-ccy  (:by-ccy acc)
+           errors  (:errors acc)
+           ordered (sort-by (fn [[ccy v]] [(- (count v)) (name ccy)]) by-ccy)]
+       (if (empty? ordered)
+         (m/->trade-tape []
+                         {:selected-currency (when (= :explicit (first mode)) (second mode))
+                          :dropped-series    []
+                          :errors            errors
+                          :raw-count         (:total acc)
+                          :warnings          []})
+         (let [[sel-ccy selected]
+               (if (= :explicit (first mode))
+                 (let [want (m/norm-ccy-kw (second mode))]
+                   [want (get by-ccy want [])])
+                 (first ordered))
+               dropped  (vec (keep (fn [[ccy v]]
+                                     (when (and (not= ccy sel-ccy) (pos? (count v)))
+                                       {:currency ccy :print-count (count v)}))
+                                   ordered))
+               warnings (if (seq dropped)
+                          [(r/warn :dropped-series
+                                   (str "Selected " (name sel-ccy) " tape (" (count selected)
+                                        " prints); dropped minority currency series: "
+                                        (str/join ", " (map #(str (name (:currency %)) " (" (:print-count %) ")")
+                                                            dropped)))
+                                   {:selected-currency sel-ccy :dropped dropped})]
+                          [])]
+           (if (and (= :explicit (first mode)) (empty? selected))
+             (r/err :empty-tape :mifid
+                    (str "No prints for explicit currency " (name sel-ccy)
+                         " (available: "
+                         (str/join ", " (map (fn [[ccy v]] (str (name ccy) ":" (count v))) ordered))
+                         ")"))
+             (m/->trade-tape selected
+                             {:selected-currency sel-ccy
+                              :dropped-series    dropped
+                              :errors            errors
+                              :raw-count         (:total acc)
+                              :warnings          warnings}))))))))
 
 ;; 4. US IEX /midquote/latest
 ;; Wire shape: {"data": {"AAPL": {"mid": 327.44, "bid": 327.37, "ask": 327.51, "session": "regular", "prev_close": 327.76}}, "as_of_ns": ...}

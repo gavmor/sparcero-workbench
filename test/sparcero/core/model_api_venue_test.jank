@@ -92,7 +92,8 @@
     (check! "sample FX rates zero errors"     true (and (>= (count (:valid fx)) 6) (empty? (:errors fx))))
     (check! "sample candles returns :sparcero/candle-series" true
             (and (m/candle-series? cs) (= 96 (count (m/series-candles cs))) (empty? (:errors (m/series-meta cs)))))
-    (check! "sample trades zero errors"       true (and (= 54 (count (:valid ts))) (empty? (:errors ts))))
+    (check! "sample trades returns :sparcero/trade-tape" true
+            (and (m/trade-tape? ts) (= 126 (count (m/tape-trades ts))) (empty? (:errors (m/tape-meta ts)))))
     (check! "sample instruments decoded as tagged :sparcero/instrument" true
             (and (= 5 (count insts)) (every? m/instrument? insts)))
 
@@ -121,7 +122,7 @@
                    (= "Bearer tok" (get-in r-tx [:headers "Authorization"])))))
 
     ;; 8. VWAP, decimation & O3 export/ingest shared schema round-trip
-    (let [[tv vwap] (venue/compute-vwap (:valid ts))
+    (let [[tv vwap] (venue/compute-vwap (m/tape-trades ts))
           bars      (m/series-candles cs)
           decimated (venue/decimate-points bars 20)
           [te csv-s] (export/export-rows :csv :candles cs)

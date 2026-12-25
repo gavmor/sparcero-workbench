@@ -4,10 +4,12 @@
             [kit.diag :as diag]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
+            [sparcero.core.export :as export]
             [sparcero.core.ingest :as ingest]
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
+            [sparcero.core.tape :as tape]
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.ui-surfaces :as surf]
             [sparcero.core.venue :as venue]
@@ -111,47 +113,55 @@
    :base-ccy         "EUR"
    :interval         "5m"
    :range            "1d"
-   ;; Chart overlays
-   :show-candles?    true
-   :show-sma?        true
-   :show-vwap?       true
-   :show-trades?     true
-   :log-x?           false
-   ;; Backtest params
-   :strategy         "sma-crossover"
-   :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
-   :data-source      :live      ;; :live | :local
-   :local-file-path  ""
-   :local-candle-series nil
-   :local-file-errors nil
-   :fast-win         6.0
-   :slow-win         18.0
-   :z-band           0.006
-   :fee-bps          5.0
-   :slippage-bps     2.0
-   :initial-capital  10000.0
-   :fx-hedged?       false
-   :show-pipeline?   false
-   ;; Memoized backtest cache
-   :bt-cache-key     nil
-   :bt-result        nil
-   :trades-for-key   nil
-   :saved-files      []
-   :status-msg       ""
-   ;; Pure transport state machine state
-   :tx               (sm/initial-state)})
+    ;; Chart overlays
+    :show-candles?    true
+    :show-sma?        true
+    :show-vwap?       true
+    :show-trades?     true
+    :log-x?           false
+    ;; Wave 2 (O5) Microsecond Transaction Tape controls
+    :tape-segment       "ALL"
+    :tape-min-size      0.0
+    :tape-currency-mode [:auto-dominant]
+    :tape-page          0
+    :tape-status-msg    ""
+    ;; Backtest params
+    :strategy         "sma-crossover"
+    :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
+    :data-source      :live      ;; :live | :local
+    :local-file-path  ""
+    :local-candle-series nil
+    :local-file-errors nil
+    :fast-win         6.0
+    :slow-win         18.0
+    :z-band           0.006
+    :fee-bps          5.0
+    :slippage-bps     2.0
+    :initial-capital  10000.0
+    :fx-hedged?       false
+    :show-pipeline?   false
+    ;; Memoized backtest cache
+    :bt-cache-key     nil
+    :bt-result        nil
+    :trades-for-key   nil
+    :saved-files      []
+    :status-msg       ""
+    ;; Pure transport state machine state
+    :tx               (sm/initial-state)})
 
 (defn valid-studio-state?
   "Atom :validator enforcing structural Studio invariants before any swap! commits."
   [st]
   (let [candles-data (get-in st [:tx :slots :candles :data])
+        trades-data  (get-in st [:tx :slots :trades :data])
         local-cs     (:local-candle-series st)
         inst-data    (get-in st [:tx :slots :resolve-isin :data])]
     (boolean
      (and (map? st)
-          (contains? #{:explorer :charts :backtest} (:active-tab st))
+          (contains? #{:explorer :charts :tape :backtest} (:active-tab st))
           (contains? api/range-presets (:range st))
           (valid-currency-mode? (:currency-mode st))
+          (valid-currency-mode? (:tape-currency-mode st))
           (contains? #{:next-open :same-close} (:fill-timing st))
           (contains? #{:live :local} (:data-source st))
           (m/finite-num? (:initial-capital st))
@@ -161,6 +171,7 @@
           (m/finite-num? (:slippage-bps st))
           (>= (double (:slippage-bps st)) 0.0)
           (or (nil? candles-data) (m/candle-series? candles-data))
+          (or (nil? trades-data) (m/trade-tape? trades-data))
           (or (nil? local-cs) (m/candle-series? local-cs))
           (or (nil? inst-data) (m/instrument? inst-data))))))
 
@@ -199,8 +210,14 @@
     (m/series-candles cs)
     []))
 
+(defn- current-trade-tape [st]
+  (let [d (get-in st [:tx :slots :trades :data])]
+    (when (m/trade-tape? d) d)))
+
 (defn- current-trades [st]
-  (or (get-in st [:tx :slots :trades :data :valid]) []))
+  (if-let [tp (current-trade-tape st)]
+    (m/tape-trades tp)
+    []))
 
 (defn- resolve-current-instrument
   "Resolves current tagged :sparcero/instrument plus any :venue-derived-isin warning."
@@ -332,6 +349,28 @@
                    :cache-dir  cache-dir})
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
 
+(defn- dispatch-trades-only! []
+  (let [st     @app-state
+        token  (:token st)
+        isin   (selected-isin st)
+        mic    (keyword (:selected-mic st))
+        tmode  (:tape-currency-mode st)
+        candles (current-candles st)
+        date   (if (seq candles)
+                 (m/epoch-sec->iso-date (:t-sec (last candles)))
+                 "2026-12-22")
+        tx-atm (atom (:tx st))]
+    (tx/dispatch! tx-atm
+                  {:slot          :trades
+                   :req           (api/req-mifid-transactions {:isin isin :mic mic :date date :token token})
+                   :decoder-fn    (fn [b p] (api/decode-mifid-trades b p {:currency-mode tmode}))
+                   :jsonl?        true
+                   :optional-404? true
+                   :sample-fn     #(sample/load-sample-trades isin mic {:currency-mode tmode})
+                   :token         token
+                   :cache-dir     cache-dir})
+    (swap! app-state assoc :tx @tx-atm :trades-for-key [isin mic date token tmode])))
+
 (defn- dispatch-all-data! []
   (let [st     @app-state
         token  (:token st)
@@ -340,6 +379,7 @@
         intv   (:interval st)
         rng    (:range st)
         cmode  (:currency-mode st)
+        tmode  (:tape-currency-mode st)
         tx-atm (atom (:tx st))]
     (tx/dispatch! tx-atm
                   {:slot       :fx
@@ -381,13 +421,14 @@
                    :cache-dir  cache-dir})
     (when (str/blank? token)
       (tx/dispatch! tx-atm
-                    {:slot       :trades
-                     :req        (api/req-mifid-transactions {:isin isin :mic mic :date "2026-12-22" :token token})
-                     :decoder-fn api/decode-mifid-trades
-                     :jsonl?     true
-                     :sample-fn  #(sample/load-sample-trades isin mic)
-                     :token      token
-                     :cache-dir  cache-dir}))
+                    {:slot          :trades
+                     :req           (api/req-mifid-transactions {:isin isin :mic mic :date "2026-12-22" :token token})
+                     :decoder-fn    (fn [b p] (api/decode-mifid-trades b p {:currency-mode tmode}))
+                     :jsonl?        true
+                     :optional-404? true
+                     :sample-fn     #(sample/load-sample-trades isin mic {:currency-mode tmode})
+                     :token         token
+                     :cache-dir     cache-dir}))
     (swap! app-state assoc :tx @tx-atm :trades-for-key nil)))
 
 (defn- maybe-auto-select-venue! []
@@ -402,32 +443,25 @@
           (let [mic-str (name def-mic)]
             (swap! app-state assoc :selected-mic mic-str :auto-mic-for nil)
             (when (not= mic-str (:selected-mic st))
-              (dispatch-candles-only!))))))))
+              (dispatch-candles-only!)
+              (dispatch-trades-only!))))))))
 
 (defn- maybe-dispatch-live-trades! []
   (let [st      @app-state
         token   (:token st)
-        candles (current-candles st)]
-    (when (and (= :charts (:active-tab st))
-               (:show-trades? st)
+        candles (current-candles st)
+        tab     (:active-tab st)]
+    (when (and (or (= :tape tab)
+                   (and (= :charts tab) (:show-trades? st)))
                (not (str/blank? token))
                (seq candles))
-      (let [isin (selected-isin st)
-            mic  (keyword (:selected-mic st))
-            date (m/epoch-sec->iso-date (:t-sec (last candles)))
-            tkey [isin mic date token]]
+      (let [isin  (selected-isin st)
+            mic   (keyword (:selected-mic st))
+            date  (m/epoch-sec->iso-date (:t-sec (last candles)))
+            tmode (:tape-currency-mode st)
+            tkey  [isin mic date token tmode]]
         (when (not= tkey (:trades-for-key st))
-          (let [tx-atm (atom (:tx st))]
-            (tx/dispatch! tx-atm
-                          {:slot            :trades
-                           :req             (api/req-mifid-transactions {:isin isin :mic mic :date date :token token})
-                           :decoder-fn      api/decode-mifid-trades
-                           :jsonl?          true
-                           :max-jsonl-lines 250
-                           :sample-fn       #(sample/load-sample-trades isin mic)
-                           :token           token
-                           :cache-dir       cache-dir})
-            (swap! app-state assoc :tx @tx-atm :trades-for-key tkey)))))))
+          (dispatch-trades-only!))))))
 
 (defn- tick-transport! []
   (let [tx-atm (atom (:tx @app-state))]
@@ -454,6 +488,7 @@
           dark?    (= "dark" (when env-thm (str/lower-case env-thm)))
           tab-kw   (case (when env-tab (str/lower-case env-tab))
                      "charts"   :charts
+                     "tape"     :tape
                      "backtest" :backtest
                      :explorer)
           inst-str (or (when (and env-inst (seq env-inst))
@@ -547,13 +582,18 @@
             known?   (some? (first (filter #(str/starts-with? % code) preset-instruments)))
             def-mic  (if known? (default-mic-for code) (:selected-mic @app-state))]
         (swap! app-state assoc
-               :selected-inst  matched
-               :inst-input     matched
-               :inst-input-err nil
-               :selected-mic   def-mic
-               :currency-mode  [:auto-dominant]
-               :data-source    :live
-               :auto-mic-for   (when-not known? code))
+               :selected-inst      matched
+               :inst-input         matched
+               :inst-input-err     nil
+               :selected-mic       def-mic
+               :currency-mode      [:auto-dominant]
+               :tape-segment       "ALL"
+               :tape-min-size      0.0
+               :tape-currency-mode [:auto-dominant]
+               :tape-page          0
+               :tape-status-msg    ""
+               :data-source        :live
+               :auto-mic-for       (when-not known? code))
         (dispatch-all-data!)))))
 
 (defn- handle-instrument-input-change! [st inp']
@@ -990,7 +1030,142 @@
         (plot-named-bars "vol" "Volume" bar-w 0.28 0.52 0.76 0.65)
         (end-plot)))))
 
-;; ---------- Tab 3: Backtesting & Simulation Workbench ----------
+;; ---------- Tab 3: Microsecond Transaction Tape (Wave 2 / O5, O(1) windowed paging) ----------
+
+(def tape-page-size 50)
+
+(defn- render-tape-kpi-strip! [summary]
+  (let [ccy    (if-let [c (:currency summary)] (name c) "-")
+        segs   (sort (keys (:segments summary)))
+        seg-s  (if (seq segs)
+                 (str/join ", " (map (fn [k] (str (name k) ":" (:prints (get (:segments summary) k)))) segs))
+                 "-")
+        items  [{:label "Prints"   :value (str (:print-count summary))}
+                {:label "Volume"   :value (format "{:.0f}" (double (:total-volume summary)))}
+                {:label "Turnover" :value (format "{:.0f} {}" (double (:total-notional summary)) ccy)}
+                {:label "Tape VWAP" :value (if-let [v (:vwap summary)]
+                                             (format "{:.4f} {}" (double v) ccy)
+                                             "-")}
+                {:label "Range"    :value (if (and (:min-price summary) (:max-price summary))
+                                            (format "{:.2f} - {:.2f}" (double (:min-price summary)) (double (:max-price summary)))
+                                            "-")}
+                {:label "Blocks"   :value (str (:block-count summary))}
+                {:label "Segments" :value seg-s}]]
+    (when (begin-table-plain "tape-kpi-strip" (count items))
+      (table-next-row)
+      (doseq [{:keys [label value]} items]
+        (table-next-col)
+        (text-colored 0.45 0.48 0.52 label)
+        (push-font-bold)
+        (text value)
+        (pop-font))
+      (end-table))))
+
+(defn- render-tape-tab! [st]
+  (let [tp       (current-trade-tape st)
+        all-tr   (if tp (m/tape-trades tp) [])
+        venues   (available-venue-mics st)
+        segments (tape/available-segments all-tr)
+        ccys     (tape/available-currencies tp (:tape-currency-mode st))
+        filtered (tape/filter-trades all-tr {:segment-mic (:tape-segment st)
+                                             :min-size    (:tape-min-size st)})
+        summary  (tape/summarize-tape filtered)
+        pg       (tape/page-slice filtered (:tape-page st) tape-page-size)
+        ts       (surf/tape-toolbar-surface st venues segments ccys pg)
+        warns    (if tp (m/tape-warnings tp) [])]
+
+    ;; Tape toolbar (Venue + Segment + Currency + Min Size + O(1) Paging + Export CSV)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id ts :tape-venue) {:width 76.0})]
+      (swap! app-state assoc :selected-mic value :tape-segment "ALL"
+             :tape-currency-mode [:auto-dominant] :tape-page 0 :tape-status-msg "")
+      (dispatch-candles-only!)
+      (dispatch-trades-only!))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id ts :tape-segment) {:width 76.0})]
+      (swap! app-state assoc :tape-segment value :tape-page 0))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id ts :tape-ccy) {:width 72.0})]
+      (swap! app-state assoc :tape-currency-mode (surf/label->currency-mode value)
+             :tape-segment "ALL" :tape-page 0 :tape-status-msg "")
+      (dispatch-trades-only!))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-bounded-numeric! (surf/control-by-id ts :tape-min-size) {:width 120.0})]
+      (swap! app-state assoc :tape-min-size value :tape-page 0))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id ts :tape-prev))
+      (swap! app-state assoc :tape-page (max 0 (dec (:page pg)))))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id ts :tape-next))
+      (swap! app-state assoc :tape-page (min (dec (:total-pages pg)) (inc (:page pg)))))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id ts :tape-export-csv))
+      (let [isin  (selected-isin st)
+            mic   (:selected-mic st)
+            path  (str "results/tape-" isin "-" mic ".csv")
+            csv-r (export/export-rows :csv :transactions filtered)]
+        (if (r/ok? csv-r)
+          (let [wr (cache/write-text-file! path (second csv-r))]
+            (if (r/ok? wr)
+              (swap! app-state assoc :tape-status-msg
+                     (str "Exported " (count filtered) " prints to " path))
+              (swap! app-state assoc :tape-status-msg
+                     (str "Export failed: " (get-in wr [1 :msg])))))
+          (swap! app-state assoc :tape-status-msg
+                 (str "Export failed: " (get-in csv-r [1 :msg]))))))
+
+    (render-warnings-banner! warns)
+    (render-tape-kpi-strip! summary)
+    (separator)
+
+    (text-colored 0.45 0.48 0.52
+                  (str "Tape: " (selected-isin st) " (" (:selected-mic st) ")"
+                       "  |  Segment: " (:tape-segment st)
+                       "  |  Page " (inc (:page pg)) " / " (:total-pages pg)
+                       "  (" (if (pos? (:total pg))
+                               (str (inc (:start-idx pg)) "-" (:end-idx pg) " of " (:total pg) " prints")
+                               "0 prints")
+                       ")"))
+    (when (seq (:tape-status-msg st))
+      (same-line)
+      (text-colored 0.16 0.56 0.30 (str "  |  " (:tape-status-msg st))))
+
+    (if (zero? (:total pg))
+      (text-wrapped 0.45 0.48 0.52
+                    (str "No transaction prints on this day for " (selected-isin st)
+                         " (" (:selected-mic st) "). Switch venue, lower Min Size, or pick another instrument."))
+      (let [tbl-h (max 240.0 (- (content-avail-y) 8.0))]
+        (when (begin-table-ex "mifid-tape-table" 7 tbl-h)
+          (table-setup-col "UTC Time (us)" 135.0)
+          (table-setup-col "Price" 110.0)
+          (table-setup-col "Size" 82.0)
+          (table-setup-col "Notional" 110.0)
+          (table-setup-col "Seg MIC" 72.0)
+          (table-setup-col "SID" 48.0)
+          (table-setup-col "Trade ID" 0.0)
+          (table-headers-row)
+          (doseq [tr (:rows pg)]
+            (let [px  (double (get-in tr [:price :amount]))
+                  ccy (name (get-in tr [:price :currency]))
+                  sz  (double (:size tr))
+                  ntl (* px sz)
+                  seg (name (or (:segment-mic tr) (:mic tr)))]
+              (table-next-row)
+              (table-next-col) (text (m/epoch-sec->hms-us (:t-sec tr)))
+              (table-next-col) (text (format "{:.4f} {}" px ccy))
+              (table-next-col) (text (format "{:.0f}" sz))
+              (table-next-col) (if (>= ntl 50000.0)
+                                 (text-colored 0.72 0.44 0.08 (format "{:.2f}" ntl))
+                                 (text (format "{:.2f}" ntl)))
+              (table-next-col) (text seg)
+              (table-next-col) (text (or (:sid tr) "-"))
+              (table-next-col) (text (or (:trade-id tr) "-"))))
+          (end-table))))))
+
+;; ---------- Tab 4: Backtesting & Simulation Workbench ----------
 
 (defn- render-kpi-strip! [kpis]
   (let [items (sm/project-kpi-strip kpis)]
@@ -1191,6 +1366,7 @@
         (case (:active-tab st')
           :explorer (render-explorer-tab! st')
           :charts   (render-charts-tab! st')
+          :tape     (render-tape-tab! st')
           :backtest (render-backtest-tab! st'))))
     (end-root)))
 

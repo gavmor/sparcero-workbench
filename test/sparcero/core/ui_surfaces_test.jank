@@ -40,10 +40,10 @@
 (defn run-tests [check!]
   ;; 1. Navigation tabs obey :mode invariants (never carry :cmd)
   (let [tabs (surf/main-nav-tabs base-state)]
-    (check! "main-nav-tabs count = 3" 3 (count tabs))
+    (check! "main-nav-tabs count = 4" 4 (count tabs))
     (check! "main-nav-tabs valid descriptors" [] (facade/check-surface tabs))
     (check! "tabs simulate to nil (never domain cmd)"
-            [nil nil nil]
+            [nil nil nil nil]
             (mapv #(facade/simulate-select % true) tabs)))
 
   ;; 2. Every surface passes facade/check-surface across representative states
@@ -61,20 +61,31 @@
               [] (facade/check-surface (surf/instrument-bar-surface st)))
       (check! (str "charts-toolbar-surface valid (" label ")")
               [] (facade/check-surface (surf/charts-toolbar-surface st ["XETR" "XPAR"] ["Auto" "EUR" "GBP"])))
+      (check! (str "tape-toolbar-surface valid (" label ")")
+              [] (facade/check-surface (surf/tape-toolbar-surface st ["XETR" "XPAR"] ["ALL" "XETA" "XEMA"] ["Auto" "EUR"]
+                                                                  {:page 0 :total-pages 3 :total 126})))
       (check! (str "backtest-controls-surface valid (" label ")")
               [] (facade/check-surface (surf/backtest-controls-surface st)))
       (check! (str "error-modal-surface valid (" label ")")
               [] (facade/check-surface (surf/error-modal-surface st)))))
 
   ;; 3. Observation laws via simulate-select
-  (let [bt-no-res (surf/backtest-controls-surface (assoc base-state :bt-result nil))
-        save-dis  (surf/control-by-id bt-no-res :bt-save-edn)
-        fast-desc (surf/control-by-id bt-no-res :bt-fast-win)
-        ft-desc   (surf/control-by-id bt-no-res :bt-fill-timing)]
+  (let [bt-no-res  (surf/backtest-controls-surface (assoc base-state :bt-result nil))
+        save-dis   (surf/control-by-id bt-no-res :bt-save-edn)
+        fast-desc  (surf/control-by-id bt-no-res :bt-fast-win)
+        ft-desc    (surf/control-by-id bt-no-res :bt-fill-timing)
+        tape-empty (surf/tape-toolbar-surface base-state ["SINT"] ["ALL"] ["Auto"]
+                                              {:page 0 :total-pages 1 :total 0})
+        tape-prev  (surf/control-by-id tape-empty :tape-prev)
+        tape-exp   (surf/control-by-id tape-empty :tape-export-csv)]
     (check! "disabled Save Result EDN carries :disabled-reason"
             true (string? (:disabled-reason save-dis)))
     (check! "disabled Save Result EDN simulates to nil"
             nil (facade/simulate-select save-dis nil))
+    (check! "disabled Prev Page on page 0 simulates to nil"
+            nil (facade/simulate-select tape-prev nil))
+    (check! "disabled Export Tape CSV on empty tape simulates to nil"
+            nil (facade/simulate-select tape-exp nil))
     (check! "bounded-numeric clamps out-of-range Ctrl+Click value"
             {:cmd {:type :studio/set-param :key :fast-win} :value 30.0}
             (facade/simulate-select fast-desc 999.0))

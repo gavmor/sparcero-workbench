@@ -93,6 +93,27 @@
                   :fx      (or (:fx t) 1.0)
                   :pnl     (:pnl t)}))}
 
+   :transactions
+   {:columns [:t_sec :iso_utc_us :price :currency :raw_currency :size :notional
+              :operating_mic :segment_mic :isin :trade_id :sid]
+    :row-fn  (fn [t]
+               (let [p   (:price t)
+                     amt (if (map? p) (double (:amount p)) (double p))
+                     sz  (double (or (:size t) 0.0))
+                     ccy (when (map? p) (:currency p))]
+                 {:t_sec         (:t-sec t)
+                  :iso_utc_us    (m/epoch-sec->iso-utc-us (:t-sec t))
+                  :price         amt
+                  :currency      ccy
+                  :raw_currency  (or (when (map? p) (:raw-currency p)) ccy)
+                  :size          sz
+                  :notional      (* amt sz)
+                  :operating_mic (or (:operating-mic t) (:mic t))
+                  :segment_mic   (or (:segment-mic t) (:mic t))
+                  :isin          (:isin t)
+                  :trade_id      (:trade-id t)
+                  :sid           (:sid t)}))}
+
    :fx
    {:columns [:base :quote :rate :as_of_date :source :via]
     :row-fn  (fn [fx]
@@ -130,11 +151,17 @@
 
 (defn export-rows
   "Pure entry point: returns [:ok serialized-str] or [:err ...].
-   Automatically unwraps tagged :sparcero/candle-series when exporting :candles."
+   Automatically unwraps tagged :sparcero/candle-series and :sparcero/trade-tape."
   [fmt entity-key rows]
   (if-let [{:keys [columns row-fn]} (get export-schemas entity-key)]
-    (let [raw-rows (if (and (= entity-key :candles) (m/candle-series? rows))
+    (let [raw-rows (cond
+                     (and (= entity-key :candles) (m/candle-series? rows))
                      (m/series-candles rows)
-                     rows)]
+
+                     (and (or (= entity-key :transactions) (= entity-key :trades))
+                          (m/trade-tape? rows))
+                     (m/tape-trades rows)
+
+                     :else rows)]
       (serialize fmt columns (map row-fn raw-rows)))
     (r/err :unsupported-entity :entity (str "Unsupported export entity: " entity-key))))

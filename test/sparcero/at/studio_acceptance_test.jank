@@ -165,6 +165,60 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest o5-microsecond-tape-segments-xlon-paging-and-export-test
+  (testing "Wave 2 (O5): Tape tab renders SAP XETA/XEMA segments with O(1) pagination + CSV export, AZN XLON string-encoded GBP/USD filtering, and quiet Bund empty state"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (testing "SAP XETR Tape shows 126 prints across 3 pages, XETA & XEMA segments, paginates, filters XEMA, and exports CSV"
+          (at/open-tab! ctx :tape)
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Segment") "Expected Segment selector on Tape tab")
+            (is (contains? labels "Currency") "Expected Currency selector on Tape tab")
+            (is (contains? labels "Export Tape CSV") "Expected Export Tape CSV button"))
+          (is (seq (at/visible-labels-matching ctx ["Page 1 / 3"]))
+              (str "Expected 3 pages for 126 SAP prints; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Page"]))))
+          (is (seq (at/visible-labels-matching ctx ["XEMA:" "XETA:"]))
+              "Expected XETA and XEMA segment counts in Tape KPI strip")
+          (when (= :xvfb (:backend ctx))
+            (is (= :ok (first (at/screenshot! ctx "/tmp/sparcero-o5-tape-sap.png")))))
+
+          (at/next-tape-page! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Page 2 / 3"]))
+              "Expected Next Page to advance to Page 2 / 3")
+
+          (at/select-segment! ctx "XEMA")
+          (is (seq (at/visible-labels-matching ctx ["Segment: XEMA"]))
+              "Expected Segment filter to narrow tape to XEMA")
+          (is (seq (at/visible-labels-matching ctx ["Page 1 / 1"]))
+              "Expected segment filter to reset pagination to Page 1 / 1")
+
+          (at/export-tape-csv! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Exported"]))
+              (str "Expected Export Tape CSV confirmation; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Export"])))))
+
+        (testing "AZN XLON string-encoded tape normalizes to GBP with :dropped-series warning and allows explicit USD override"
+          (at/select-preset! ctx "GB0009895292 (AZN)")
+          (is (seq (at/visible-labels-matching ctx ["WARN: dropped-series"]))
+              "Expected monoidal amber :dropped-series warning for AZN XLON 2 USD prints")
+          (is (seq (at/visible-labels-matching ctx ["54 prints"]))
+              (str "Expected 54 dominant GBP prints on AZN XLON; got: "
+                   (pr-str (at/visible-labels-matching ctx ["prints"]))))
+          (at/select-currency! ctx "USD")
+          (is (seq (at/visible-labels-matching ctx ["2 prints"]))
+              (str "Expected 2 minority USD prints on explicit USD override; got: "
+                   (pr-str (at/visible-labels-matching ctx ["prints"])))))
+
+        (testing "Quiet German Bund DE0001102580 shows clean empty tape without NET ERROR"
+          (at/lookup-instrument! ctx "DE0001102580")
+          (is (seq (at/visible-labels-matching ctx ["No transaction prints on this day"]))
+              "Expected clean empty-tape notice for quiet bond day")
+          (is (empty? (at/visible-labels-matching ctx ["NET ERROR"]))
+              "Empty/404 bond tape must never flash red NET ERROR"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

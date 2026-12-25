@@ -60,6 +60,7 @@
   (let [label (case tab
                 :explorer "Explorer"
                 :charts   "Charts"
+                :tape     "Tape"
                 :backtest "Backtest")]
     (check! (td/click! label) (str "Tab not found: " label))
     (check! (td/step! 2) "Failed to settle after tab switch")))
@@ -111,14 +112,37 @@
   (select-combo! ctx "Presets" preset-label 3))
 
 (defn select-venue!
-  "Selects a trading venue MIC from the Charts Venue selector."
+  "Selects a trading venue MIC from the Venue selector."
   [ctx mic]
   (select-combo! ctx "Venue" mic 3))
 
+(defn select-segment!
+  "Selects a MiFID II segment MIC ('ALL', 'XETA', 'XEMA', ...) on the Tape tab."
+  [ctx seg]
+  (select-combo! ctx "Segment" seg 2))
+
 (defn select-currency!
-  "Selects a candle series currency ('Auto' or ISO code like 'EUR'/'GBP') on Charts."
+  "Selects a candle or tape currency ('Auto' or ISO code like 'EUR'/'GBP'/'USD')."
   [ctx ccy]
   (select-combo! ctx "Currency" ccy 3))
+
+(defn next-tape-page!
+  "Advances the Transaction Tape by one page."
+  [ctx]
+  (click! ctx "Next Page")
+  (step! ctx 2))
+
+(defn prev-tape-page!
+  "Moves the Transaction Tape back one page."
+  [ctx]
+  (click! ctx "Prev Page")
+  (step! ctx 2))
+
+(defn export-tape-csv!
+  "Exports the active filtered Transaction Tape to CSV."
+  [ctx]
+  (click! ctx "Export Tape CSV")
+  (step! ctx 2))
 
 (defn select-range!
   "Selects a MiFID II candle range preset ('1d', '5d', '30d', '90d', 'all')."
