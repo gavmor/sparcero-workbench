@@ -201,8 +201,8 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "80/80 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (80/80 passed)")
+        assert p.returncode == 0 and "86/86 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (86/86 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -212,13 +212,25 @@ def main():
         assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave2/ (10/10 passed)")
 
+        p = run_cli(["scenarios", "--filter", "wave3/"])
+        assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave3/ (6/6 passed)")
+
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter pod/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--gaps"])
-        assert p.returncode == 0 and "Recorded capability gaps (18):" in p.stdout and "Gap #1 " not in p.stdout and "Gap #2" in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios --gaps (18 remaining gaps; Gap #1 closed)")
+        assert (p.returncode == 0
+                and "Recorded capability gaps (13):" in p.stdout
+                and "Gap #1 " not in p.stdout
+                and "Gap #4 " not in p.stdout
+                and "Gap #5 " not in p.stdout
+                and "Gap #6 " not in p.stdout
+                and "Gap #7 " not in p.stdout
+                and "Gap #9 " not in p.stdout
+                and "Gap #2 " in p.stdout), p.stdout + p.stderr
+        print("ok   compiled APE scenarios --gaps (13 remaining gaps; Gaps #1,#4,#5,#6,#7,#9 closed)")
 
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])
@@ -239,8 +251,34 @@ def main():
         print("ok   offline backtest Cartesian grid sweep (3x2=6 runs)")
 
         p = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12"])
-        assert p.returncode == 0 and "PASS" in p.stdout, p.stdout + p.stderr
-        print("ok   offline backtest CLI flags desugaring")
+        assert p.returncode == 0 and "PASS" in p.stdout and "MAR" in p.stdout and "STREAK" in p.stdout, p.stdout + p.stderr
+        print("ok   offline backtest CLI flags desugaring (with Wave 3 survival KPI columns)")
+
+        # 1a. Wave 3 (O6): risk flags + --ablate-stops + --n-bar-ladder
+        o6_edn = os.path.join(tmp, "o6-risk.edn")
+        p_o6 = run_cli([
+            "backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+            "--stop-atr", "2.0", "--stop-eval", "eod", "--target-r", "2.0",
+            "--risk-pct", "1.0", "--max-notional-pct", "25", "--eod-flat", "XETR",
+            "--out", o6_edn,
+        ])
+        assert p_o6.returncode == 0 and "PASS" in p_o6.stdout and os.path.exists(o6_edn), p_o6.stdout + p_o6.stderr
+        with open(o6_edn) as fh:
+            o6_txt = fh.read()
+        assert ":exit-attribution" in o6_txt and ":risk-audit" in o6_txt and ":eod-close" in o6_txt, o6_txt[:300]
+        print("ok   Wave 3 O6 backtest risk flags + EDN :exit-attribution / :risk-audit")
+
+        p_abl = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12", "--stop-atr", "2.0", "--ablate-stops"])
+        assert (p_abl.returncode == 0
+                and "Phantom (No Stop)" in p_abl.stdout
+                and "EOD-Close Stop" in p_abl.stdout
+                and "Intraday H/L Stop" in p_abl.stdout
+                and "Verdict:" in p_abl.stdout), p_abl.stdout + p_abl.stderr
+        print("ok   Wave 3 O6 --ablate-stops 3-way identical-1R comparison")
+
+        p_lad = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12", "--n-bar-ladder", "1,2,3,5,10"])
+        assert p_lad.returncode == 0 and "N-Bar Entry Edge Ladder" in p_lad.stdout and "10" in p_lad.stdout, p_lad.stdout + p_lad.stderr
+        print("ok   Wave 3 O6 --n-bar-ladder 1,2,3,5,10")
 
         # 1b. Wave 1 O3 & Wave 2 O5: CLI export (CSV & JSONL) + lossless BYO --csv / --jsonl + accumulating rejection
         sap_csv = os.path.join(tmp, "sap.csv")

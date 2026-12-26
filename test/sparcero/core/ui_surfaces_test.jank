@@ -108,4 +108,61 @@
     (check! "Go button binds ##inst-go" "Go##inst-go" (facade/imgui-label go-desc))
     (check! "Instrument input binds ##inst-isin" "Instrument##inst-isin" (facade/imgui-label isin-desc))
     (check! "Screensaver button binds ##top-screensaver" "Screensaver##top-screensaver" (facade/imgui-label ss-desc))
-    (check! "Exit Screensaver button binds ##screensaver-exit" "Exit Screensaver##screensaver-exit" (facade/imgui-label exit-desc))))
+    (check! "Exit Screensaver button binds ##screensaver-exit" "Exit Screensaver##screensaver-exit" (facade/imgui-label exit-desc)))
+
+  ;; 5. Wave 3 (O6) Risk Core drawer variants, 1:1 EDN parity, summary pill, and survival KPI rows
+  (let [st-phantom (assoc base-state
+                          :risk-drawer-open? true
+                          :risk-stop-kind "None"
+                          :risk-sizing-kind "Risk % (1R)"
+                          :risk-pct 1.0
+                          :risk-phantom-atr 2.0
+                          :risk-max-notional-pct 25.0
+                          :risk-target-r 2.0
+                          :risk-eod-flat "XETR")
+        st-atr     (assoc st-phantom
+                          :risk-stop-kind "ATR"
+                          :risk-stop-val 2.5
+                          :risk-eval-mode "EOD Close")
+        s-closed   (surf/backtest-controls-surface base-state)
+        s-phantom  (surf/backtest-controls-surface st-phantom)
+        s-atr      (surf/backtest-controls-surface st-atr)
+        r-phantom  (surf/studio-state->risk-map st-phantom)
+        r-atr      (surf/studio-state->risk-map st-atr)
+        rows-zero  (sm/project-survival-kpi-rows {:total-return-pct 0.0 :max-drawdown-pct 0.0
+                                                  :max-consec-losses 0 :pct-bars-underwater 0.0
+                                                  :trade-count 0 :closed-trade-count 0}
+                                                 {:gap-through-stops 0 :worst-r nil})]
+    (check! "O6 Risk Core drawer open (phantom) passes facade/check-surface" [] (facade/check-surface s-phantom))
+    (check! "O6 Risk Core drawer open (ATR EOD) passes facade/check-surface" [] (facade/check-surface s-atr))
+    (check! "O6 Risk Core closed hides active risk variant controls" nil (surf/control-by-id s-closed :bt-risk-stop-kind))
+    (check! "O6 Phantom mode exposes :bt-risk-phantom-atr and hides :bt-risk-stop-val"
+            [true nil]
+            [(some? (surf/control-by-id s-phantom :bt-risk-phantom-atr))
+             (surf/control-by-id s-phantom :bt-risk-stop-val)])
+    (check! "O6 ATR mode exposes :bt-risk-stop-val + :bt-risk-eval-mode and hides :bt-risk-phantom-atr"
+            [true true nil]
+            [(some? (surf/control-by-id s-atr :bt-risk-stop-val))
+             (some? (surf/control-by-id s-atr :bt-risk-eval-mode))
+             (surf/control-by-id s-atr :bt-risk-phantom-atr)])
+    (check! "O6 studio-state->risk-map projects phantom sizing + XETR EOD flat"
+            {:stop [:none]
+             :target [:r-mult 2.0]
+             :sizing [:risk-r 0.01 {:max-notional-pct 0.25 :phantom [:atr 2.0]}]
+             :eod [:exchange-close :XETR]}
+            {:stop (:stop r-phantom)
+             :target (:target r-phantom)
+             :sizing (:sizing r-phantom)
+             :eod (get-in r-phantom [:exit :eod-flat])})
+    (check! "O6 studio-state->risk-map projects ATR EOD-close stop"
+            [:atr 2.5 :eod-close]
+            [(first (:stop r-atr)) (second (:stop r-atr)) (:eval-mode r-atr)])
+    (check! "O6 risk-summary-pill surfaces Phantom + Cap + Flat + DoF"
+            "Risk: Phantom 2.0xATR | 2.0R Tgt | 1.0%R (Cap 25%) | Flat XETR | DoF 2"
+            (surf/risk-summary-pill st-phantom))
+    (check! "O6 project-survival-kpi-rows emits 2 nil-safe 7-col rows on 0-trade run"
+            [7 7 "N/A" "N/A"]
+            [(count (:row1 rows-zero))
+             (count (:row2 rows-zero))
+             (:value (second (:row1 rows-zero)))
+             (:value (second (:row2 rows-zero)))])))

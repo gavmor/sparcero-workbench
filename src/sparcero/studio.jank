@@ -5,6 +5,7 @@
             [kit.ui-components :as ui]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
             [sparcero.core.export :as export]
             [sparcero.core.ingest :as ingest]
             [sparcero.core.model :as m]
@@ -88,7 +89,7 @@
 ;; - Unified instrument selector supports watchlist presets and arbitrary ISO-6166 ISINs
 ;;   (validated through `m/->isin` before any HTTP dispatch) with auto-venue selection.
 ;; - Single monoidal amber warning banner renders :dropped-series, :suspected-unadjusted-split,
-;;   and :venue-derived-isin uniformly across tabs.
+;;   :venue-derived-isin, and Wave 3 O6 :risk-audit notices uniformly across tabs.
 
 (def cache-dir "data/cache")
 
@@ -104,7 +105,7 @@
 (def initial-studio-state
   {:initialized?     false
    :dark?            false
-   :active-tab       :explorer ;; :explorer | :charts | :backtest
+   :active-tab       :explorer ;; :explorer | :charts | :tape | :backtest
    :sync-tab         nil       ;; one-shot programmatic tab sync (e.g. SPARCERO_TAB)
    :token            ""
    :show-token-box?  false
@@ -119,44 +120,60 @@
    :base-ccy         "EUR"
    :interval         "5m"
    :range            "1d"
-    ;; Chart overlays
-    :show-candles?    true
-    :show-sma?        true
-    :show-vwap?       true
-    :show-trades?     true
-    :log-x?           false
-    ;; Wave 2 (O5 + RFC #2) Microsecond Transaction Tape controls
-    :tape-segment       "ALL"
-    :tape-min-size      0.0
-    :tape-currency-mode [:auto-dominant]
-    :tape-focus-idx     nil
-    :tape-scroll-to-idx nil
-    :tape-status-msg    ""
-    ;; Backtest params
-    :strategy         "sma-crossover"
-    :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
-    :data-source      :live      ;; :live | :local
-    :local-file-path  ""
-    :local-candle-series nil
-    :local-file-errors nil
-    :fast-win         6.0
-    :slow-win         18.0
-    :z-band           0.006
-    :fee-bps          5.0
-    :slippage-bps     2.0
-    :initial-capital  10000.0
-    :fx-hedged?       false
-    :show-pipeline?   false
-    ;; Memoized backtest cache
-    :bt-cache-key     nil
-    :bt-result        nil
-    :trades-for-key   nil
-    :saved-files      []
-    :status-msg       ""
-    ;; Fullscreen animated chart screensaver state
-    :screensaver      ss/initial-state
-    ;; Pure transport state machine state
-    :tx               (sm/initial-state)})
+   ;; Chart overlays
+   :show-candles?    true
+   :show-sma?        true
+   :show-vwap?       true
+   :show-trades?     true
+   :log-x?           false
+   ;; Wave 2 (O5 + RFC #2) Microsecond Transaction Tape controls
+   :tape-segment       "ALL"
+   :tape-min-size      0.0
+   :tape-currency-mode [:auto-dominant]
+   :tape-focus-idx     nil
+   :tape-scroll-to-idx nil
+   :tape-status-msg    ""
+   ;; Backtest params
+   :strategy         "sma-crossover"
+   :fill-timing      :next-open ;; :next-open (default) | :same-close (legacy opt-in)
+   :data-source      :live      ;; :live | :local
+   :local-file-path  ""
+   :local-candle-series nil
+   :local-file-errors nil
+   :fast-win         6.0
+   :slow-win         18.0
+   :z-band           0.006
+   :fee-bps          5.0
+   :slippage-bps     2.0
+   :initial-capital  10000.0
+   :fx-hedged?       false
+   :show-pipeline?   false
+   ;; Wave 3 (O6) Backtest Risk Core controls (defaults match bt/default-risk)
+   :risk-drawer-open?     false
+   :risk-stop-kind        "None"
+   :risk-stop-val         2.0
+   :risk-eval-mode        "Intraday H/L"
+   :risk-sizing-kind      "Fixed %"
+   :risk-pct              1.0
+   :risk-phantom-atr      2.0
+   :risk-max-notional-pct 25.0
+   :risk-target-r         0.0
+   :risk-max-hold-bars    0.0
+   :risk-eod-flat         "None"
+   :risk-atr-win          14.0
+   :bt-lower-view         "Drawdown"
+   :bt-trade-filter       "All"
+   :bt-risk-err           nil
+   ;; Memoized backtest cache
+   :bt-cache-key     nil
+   :bt-result        nil
+   :trades-for-key   nil
+   :saved-files      []
+   :status-msg       ""
+   ;; Fullscreen animated chart screensaver state
+   :screensaver      ss/initial-state
+   ;; Pure transport state machine state
+   :tx               (sm/initial-state)})
 
 (defn valid-studio-state?
   "Atom :validator enforcing structural Studio invariants before any swap! commits."
@@ -186,6 +203,7 @@
           (ss/valid-state? (:screensaver st))))))
 
 (def app-state (atom initial-studio-state :validator valid-studio-state?))
+(def ablation-cache (atom {}))
 
 (defn- selected-isin [st]
   (let [s (str/trim (or (:selected-inst st) ""))]
@@ -314,11 +332,29 @@
   (let [bt-res (:bt-result st)]
     (named-series-clear! "equity")
     (named-series-clear! "dd")
+    (named-series-clear! "bt-exit-stop")
+    (named-series-clear! "bt-exit-gap")
+    (named-series-clear! "bt-exit-target")
+    (named-series-clear! "bt-exit-time")
     (when bt-res
-      (doseq [{:keys [t-sec v]} (:equity-curve bt-res)]
-        (named-series-push! "equity" t-sec v))
-      (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
-        (named-series-push! "dd" t-sec v)))))
+      (let [eq-by-t (into {} (map (fn [{:keys [t-sec v]}] [t-sec v]) (:equity-curve bt-res)))]
+        (doseq [{:keys [t-sec v]} (:equity-curve bt-res)]
+          (named-series-push! "equity" t-sec v))
+        (doseq [{:keys [t-sec v]} (:drawdown-curve bt-res)]
+          (named-series-push! "dd" t-sec v))
+        (doseq [{:keys [t-sec side exit-reason]} (:trades bt-res)]
+          (when (= :sell side)
+            (when-let [eq-v (get eq-by-t t-sec)]
+              (case exit-reason
+                (:stop :eod-stop-open :eod-stop-close)
+                (named-series-push! "bt-exit-stop" t-sec eq-v)
+                :gap-stop
+                (named-series-push! "bt-exit-gap" t-sec eq-v)
+                (:target :target-gap :eod-target-open :eod-target-close)
+                (named-series-push! "bt-exit-target" t-sec eq-v)
+                (:time-exit :eod-flat)
+                (named-series-push! "bt-exit-time" t-sec eq-v)
+                nil))))))))
 
 (def plot-watch-key :studio/plot-sync)
 
@@ -554,12 +590,14 @@
 ;; ---------- Memoized backtest (runs ONLY when params or candle series change) ----------
 
 (defn- ensure-backtest! []
-  (let [st     @app-state
-        cs     (current-candle-series st)
+  (let [st      @app-state
+        cs      (current-candle-series st)
         candles (if cs (m/series-candles cs) [])
+        risk    (surf/studio-state->risk-map st)
         key-vec [(:strategy st) (:fill-timing st) (long (:fast-win st)) (long (:slow-win st))
                  (:z-band st) (:fee-bps st) (:slippage-bps st)
                  (:initial-capital st) (:base-ccy st) (:fx-hedged? st)
+                 risk
                  (count candles) (:t-sec (first candles)) (:c (last candles))]]
     (when (and cs (not= key-vec (:bt-cache-key st)))
       (let [fx-idx (current-fx-index st)
@@ -570,6 +608,7 @@
                             :slippage-bps    (:slippage-bps st)
                             :fx-hedged?      (:fx-hedged? st)
                             :fill-timing     (:fill-timing st)
+                            :risk            risk
                             :strategy        strat
                             :fast-win        (long (:fast-win st))
                             :slow-win        (long (:slow-win st))
@@ -578,9 +617,14 @@
                      (assoc :buy  [:lt :c [:mul :vwap 0.995]]
                             :sell [:gt :c [:mul :vwap 1.005]]))
             res    (bt/run-backtest params cs (venue/fx-rate-fn-from-index fx-idx))]
-        (swap! app-state assoc
-               :bt-cache-key key-vec
-               :bt-result    (r/reither (constantly nil) identity res))))))
+        (if (r/ok? res)
+          (swap! app-state assoc
+                 :bt-cache-key key-vec
+                 :bt-result    (second res)
+                 :bt-risk-err  nil)
+          (swap! app-state assoc
+                 :bt-cache-key key-vec
+                 :bt-risk-err  (get-in res [1 :msg] "Invalid risk parameters")))))))
 
 ;; ---------- Shared Monoidal Amber Warning Banner ----------
 
@@ -1226,19 +1270,23 @@
                 (table-next-col) (text (or (:trade-id tr) "-")))))
           (end-table))))))
 
-;; ---------- Tab 4: Backtesting & Simulation Workbench ----------
+;; ---------- Tab 4: Backtesting & Simulation Workbench (Wave 3 O6 Risk Core) ----------
 
-(defn- render-kpi-strip! [kpis]
-  (let [items (sm/project-kpi-strip kpis)]
-    (when (begin-table-plain "kpi-strip" (count items))
-      (table-next-row)
-      (doseq [{:keys [label value]} items]
-        (table-next-col)
-        (text-colored 0.45 0.48 0.52 label)
-        (push-font-bold)
-        (text value)
-        (pop-font))
-      (end-table))))
+(defn- render-kpi-row! [id items]
+  (when (begin-table-plain id (count items))
+    (table-next-row)
+    (doseq [{:keys [label value]} items]
+      (table-next-col)
+      (text-colored 0.45 0.48 0.52 label)
+      (push-font-bold)
+      (text value)
+      (pop-font))
+    (end-table)))
+
+(defn- render-survival-kpi-strip! [kpis risk-audit]
+  (let [{:keys [row1 row2]} (sm/project-survival-kpi-rows kpis risk-audit)]
+    (render-kpi-row! "kpi-strip-pain" row1)
+    (render-kpi-row! "kpi-strip-edge" row2)))
 
 (defn- render-pipeline-graph! [st]
   (nodes-begin)
@@ -1266,7 +1314,7 @@
   (node-title-color-pop)
 
   (node-title-color 0.56 0.30 0.66)
-  (node-begin 4 "4. Execution" 600.0 20.0)
+  (node-begin 4 "4. Risk & Exec" 600.0 20.0)
   (node-input 41 "sig")
   (text (format "{} {:.0f}bps" (name (:fill-timing st)) (double (:fee-bps st))))
   (node-output 42 "fills")
@@ -1286,13 +1334,170 @@
   (node-link 104 42 51)
   (nodes-end))
 
+(defn- fmt-r-cell [v]
+  (if (number? v) (format "{:+.2f}R" (double v)) "-"))
+
+(defn- render-risk-drawer! [st bs]
+  (separator-text "Risk Core (O6)")
+  (text-wrapped 0.16 0.44 0.68 (surf/risk-summary-pill st))
+  (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id bs :bt-risk-open))]
+    (swap! app-state assoc (:key cmd) value))
+  (when (:risk-drawer-open? st)
+    (doseq [sid [:bt-risk-stop-kind :bt-risk-eval-mode :bt-risk-sizing-kind :bt-risk-eod-flat]]
+      (when-let [desc (surf/control-by-id bs sid)]
+        (when-let [{:keys [cmd value]} (ui/render-selection! desc {:width 155.0})]
+          (swap! app-state assoc (:key cmd) value))))
+    (doseq [nid [:bt-risk-stop-val :bt-risk-pct :bt-risk-max-notional
+                 :bt-risk-phantom-atr :bt-risk-target-r :bt-risk-max-hold :bt-risk-atr-win]]
+      (when-let [desc (surf/control-by-id bs nid)]
+        (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! desc)]
+          (swap! app-state assoc (:key cmd) value))))
+    (when-let [rerr (:bt-risk-err st)]
+      (text-wrapped 0.80 0.25 0.18 (str "Risk error: " rerr)))))
+
+(defn- render-exit-audit-view! [bt-res lower-h]
+  (let [attr  (vec (or (:exit-attribution bt-res) []))
+        audit (:risk-audit bt-res)]
+    (text-colored 0.45 0.48 0.52
+                  (format "Audit: Gap Stops={}  |  Extra Gap Loss={:.2f}  |  Ambiguous H/L={}  |  Worst R={}  |  -50% Gap Hit={:.1f}%  |  DoF={}"
+                          (long (or (:gap-through-stops audit) 0))
+                          (double (or (:extra-gap-loss audit) 0.0))
+                          (long (or (:ambiguous-hl-bars audit) 0))
+                          (fmt-r-cell (:worst-r audit))
+                          (double (or (:gap-50-equity-hit-pct audit) 0.0))
+                          (long (or (:dof audit) 0))))
+    (if (empty? attr)
+      (text-wrapped 0.45 0.48 0.52 "No closed trades yet to attribute by exit reason.")
+      (when (begin-table-ex "exit-audit-table" 6 (max 140.0 (- lower-h 28.0)))
+        (table-setup-col "Exit Reason" 120.0)
+        (table-setup-col "Trades" 65.0)
+        (table-setup-col "% All" 70.0)
+        (table-setup-col "Avg R" 80.0)
+        (table-setup-col "Total R" 85.0)
+        (table-setup-col "Gap Drag R" 0.0)
+        (table-headers-row)
+        (doseq [{:keys [reason trades pct-all avg-r total-r gap-drag-r]} attr]
+          (table-next-row)
+          (table-next-col) (text (name (or reason :signal)))
+          (table-next-col) (text (str (long trades)))
+          (table-next-col) (text (format "{:.1f}%" (double pct-all)))
+          (table-next-col) (text (fmt-r-cell avg-r))
+          (table-next-col) (text (fmt-r-cell total-r))
+          (table-next-col) (text (format "{:+.2f}R" (double (or gap-drag-r 0.0)))))
+        (end-table)))))
+
+(defn- filter-bt-trades [trades mode]
+  (case mode
+    "Gaps"
+    (filterv #(= :gap-stop (:exit-reason %)) trades)
+    "Worst R"
+    (->> trades
+         (filter #(some? (:realized-r %)))
+         (sort-by #(double (:realized-r %)))
+         vec)
+    (vec trades)))
+
+(defn- render-trade-log-view! [st bs bt-res lower-h]
+  (when-let [{:keys [value]}
+             (ui/render-selection! (surf/control-by-id bs :bt-trade-filter) {:width 120.0})]
+    (swap! app-state assoc :bt-trade-filter value))
+  (same-line)
+  (let [all-tr   (vec (or (:trades bt-res) []))
+        shown    (filter-bt-trades all-tr (:bt-trade-filter st))]
+    (text-colored 0.45 0.48 0.52
+                  (str "  Showing " (count shown) " / " (count all-tr) " fills ("
+                       (get-in bt-res [:kpis :trade-count]) " positions)"))
+    (when (begin-table-ex "trade-ledger" 9 (max 140.0 (- lower-h 30.0)))
+      (ui/table-setup-scroll-freeze! 0 1)
+      (table-setup-col "Time" 98.0)
+      (table-setup-col "Side" 44.0)
+      (table-setup-col "Reason" 96.0)
+      (table-setup-col "Qty" 68.0)
+      (table-setup-col "Fill Px" 74.0)
+      (table-setup-col "Real R" 68.0)
+      (table-setup-col "Gap R" 64.0)
+      (table-setup-col "Notl %" 62.0)
+      (table-setup-col "Realized PnL" 0.0)
+      (table-headers-row)
+      (ui/with-list-clipper!
+        {:count      (count shown)
+         :row-height (ui/text-line-height-with-spacing)}
+        (fn [i]
+          (let [tr (nth shown i)]
+            (table-next-row)
+            (table-next-col) (text (str (long (:t-sec tr))))
+            (table-next-col) (if (= :buy (:side tr))
+                               (text-colored 0.14 0.56 0.30 "BUY")
+                               (text-colored 0.78 0.20 0.20 "SELL"))
+            (table-next-col) (text (if-let [r (:exit-reason tr)] (name r) "-"))
+            (table-next-col) (text (format "{:.2f}" (double (:qty tr))))
+            (table-next-col) (text (format "{:.2f}" (double (:price tr))))
+            (table-next-col) (text (fmt-r-cell (:realized-r tr)))
+            (table-next-col) (text (fmt-r-cell (:gap-slip-r tr)))
+            (table-next-col) (text (if-let [np (:notional-pct tr)] (format "{:.1f}%" (double np)) "-"))
+            (table-next-col) (if-let [pnl (:pnl tr)]
+                               (if (>= pnl 0.0)
+                                 (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
+                                 (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
+                               (text "-")))))
+      (end-table))))
+
+(defn- render-stop-ablation-view! [st lower-h]
+  (if-let [cs (current-candle-series st)]
+    (let [strat   (keyword (:strategy st))
+          risk    (surf/studio-state->risk-map st)
+          spec    {:execution {:initial-capital (:initial-capital st)
+                               :base-ccy        (keyword (:base-ccy st))
+                               :fee-bps         (:fee-bps st)
+                               :slippage-bps    (:slippage-bps st)
+                               :fx-hedged?      (:fx-hedged? st)
+                               :fill-timing     (:fill-timing st)
+                               :risk            risk}
+                   :strategy  (cond-> {:name   strat
+                                       :params {:fast-win (long (:fast-win st))
+                                                :slow-win (long (:slow-win st))
+                                                :z-band   (:z-band st)}}
+                                (= strat :expr)
+                                (assoc :buy  [:lt :c [:mul :vwap 0.995]]
+                                       :sell [:gt :c [:mul :vwap 1.005]]))}
+          fx-fn   (venue/fx-rate-fn-from-index (current-fx-index st))
+          abl-res (exp/cached-ablate-stops ablation-cache spec cs fx-fn)]
+      (if (r/err? abl-res)
+        (text-wrapped 0.80 0.25 0.18 (str "Stop Ablation unavailable: " (get-in abl-res [1 :msg])))
+        (let [{:keys [stop-spec rows verdict]} (second abl-res)]
+          (text-colored 0.16 0.44 0.68
+                        (str "Stop Ablation (identical 1R=" (pr-str stop-spec) ")  |  " verdict))
+          (when (begin-table-ex "stop-ablation-table" 8 (max 130.0 (- lower-h 28.0)))
+            (table-setup-col "Variant" 135.0)
+            (table-setup-col "Return" 74.0)
+            (table-setup-col "Max DD" 74.0)
+            (table-setup-col "MAR" 60.0)
+            (table-setup-col "Total R" 74.0)
+            (table-setup-col "Avg R" 70.0)
+            (table-setup-col "UW%" 56.0)
+            (table-setup-col "Gap Stops" 0.0)
+            (table-headers-row)
+            (doseq [{:keys [label total-return-pct max-drawdown-pct mar total-r avg-r
+                            pct-bars-underwater gap-through-stops]} rows]
+              (table-next-row)
+              (table-next-col) (text label)
+              (table-next-col) (text (format "{:+.2f}%" (double (or total-return-pct 0.0))))
+              (table-next-col) (text (format "-{:.2f}%" (double (or max-drawdown-pct 0.0))))
+              (table-next-col) (text (if (number? mar) (format "{:.2f}" (double mar)) "N/A"))
+              (table-next-col) (text (fmt-r-cell total-r))
+              (table-next-col) (text (fmt-r-cell avg-r))
+              (table-next-col) (text (format "{:.0f}%" (double (or pct-bars-underwater 0.0))))
+              (table-next-col) (text (str (long (or gap-through-stops 0)))))
+            (end-table)))))
+    (text "Waiting for candle series...")))
+
 (defn- render-backtest-tab! [st]
   (ensure-backtest!)
   (let [st     @app-state
         bt-res (:bt-result st)
         bs     (surf/backtest-controls-surface st)
         avail-h (max 300.0 (- (content-avail-y) 8.0))
-        left-w  270.0]
+        left-w  278.0]
 
     (try
       (begin-child-bordered "bt-controls" left-w avail-h true)
@@ -1317,6 +1522,8 @@
       (doseq [tid [:bt-fx-hedged :bt-show-pipeline]]
         (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id bs tid))]
           (swap! app-state assoc (:key cmd) value)))
+
+      (render-risk-drawer! st bs)
 
       (separator-text "Local Data (CSV/JSONL)")
       (when (= :local (:data-source st))
@@ -1343,12 +1550,15 @@
         (when bt-res
           (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
             (cache/write-edn-file! path
-                                   {:schema/version 1
-                                    :kpis           (:kpis bt-res)
-                                    :trades         (:trades bt-res)
-                                    :warnings       (:warnings bt-res)
-                                    :curves         {:equity (:equity-curve bt-res)
-                                                     :drawdown (:drawdown-curve bt-res)}})
+                                   {:schema/version   1
+                                    :risk             (:risk bt-res)
+                                    :kpis             (:kpis bt-res)
+                                    :exit-attribution (:exit-attribution bt-res)
+                                    :risk-audit       (:risk-audit bt-res)
+                                    :trades           (:trades bt-res)
+                                    :warnings         (:warnings bt-res)
+                                    :curves           {:equity   (:equity-curve bt-res)
+                                                       :drawdown (:drawdown-curve bt-res)}})
             (swap! app-state assoc
                    :status-msg (str "Saved " path)
                    :saved-files (cache/list-edn-files "results")))))
@@ -1364,54 +1574,37 @@
         (text "Waiting for candle data...")
         (do
           (render-warnings-banner! (collect-active-warnings st))
-          (render-kpi-strip! (:kpis bt-res))
+          (render-survival-kpi-strip! (:kpis bt-res) (:risk-audit bt-res))
           (separator)
 
           (when (:show-pipeline? st)
             (try
-              (begin-child-bordered "pipeline-pane" 0.0 142.0 false)
+              (begin-child-bordered "pipeline-pane" 0.0 135.0 false)
               (render-pipeline-graph! st)
               (finally (end-child))))
 
-          (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 190.0 "UTC Time" (:base-ccy st) true false)
+          (when (begin-plot-axes (str "Equity Curve (" (:base-ccy st) ")") -1.0 185.0 "UTC Time" (:base-ccy st) true false)
             (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
+            (plot-named-scatter "bt-exit-stop"   "Stop"   4.5 0.85 0.42 0.12 0.95)
+            (plot-named-scatter "bt-exit-gap"    "Gap"    6.0 0.85 0.14 0.14 0.95)
+            (plot-named-scatter "bt-exit-target" "Target" 4.5 0.14 0.64 0.32 0.95)
+            (plot-named-scatter "bt-exit-time"   "Timed"  4.0 0.52 0.34 0.76 0.95)
             (end-plot))
 
-          (when (begin-plot-axes "Drawdown (%)" -1.0 155.0 "UTC Time" "%" true false)
-            (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
-            (end-plot))
+          (when-let [{:keys [value]}
+                     (ui/render-selection! (surf/control-by-id bs :bt-lower-view) {:width 160.0})]
+            (swap! app-state assoc :bt-lower-view value))
 
-          (separator-text (str "Simulated Trade Ledger (" (count (:trades bt-res)) " fills / "
-                               (get-in bt-res [:kpis :trade-count]) " positions)"))
-          (let [bt-trades (vec (or (:trades bt-res) []))]
-            (when (begin-table-ex "trade-ledger" 6 160.0)
-              (ui/table-setup-scroll-freeze! 0 1)
-              (table-setup-col "Time" 105.0)
-              (table-setup-col "Side" 54.0)
-              (table-setup-col "Qty" 82.0)
-              (table-setup-col "Fill Px" 86.0)
-              (table-setup-col "FX" 68.0)
-              (table-setup-col "Realized PnL" 0.0)
-              (table-headers-row)
-              (ui/with-list-clipper!
-                {:count      (count bt-trades)
-                 :row-height (ui/text-line-height-with-spacing)}
-                (fn [i]
-                  (let [tr (nth bt-trades i)]
-                    (table-next-row)
-                    (table-next-col) (text (str (long (:t-sec tr))))
-                    (table-next-col) (if (= :buy (:side tr))
-                                       (text-colored 0.14 0.56 0.30 "BUY")
-                                       (text-colored 0.78 0.20 0.20 "SELL"))
-                    (table-next-col) (text (format "{:.3f}" (double (:qty tr))))
-                    (table-next-col) (text (format "{:.2f}" (double (:price tr))))
-                    (table-next-col) (text (format "{:.4f}" (double (:fx tr))))
-                    (table-next-col) (if-let [pnl (:pnl tr)]
-                                       (if (>= pnl 0.0)
-                                         (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
-                                         (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
-                                       (text "-")))))
-              (end-table)))))
+          (let [lower-h (max 160.0 (- (content-avail-y) 8.0))
+                lv      (or (:bt-lower-view st) "Drawdown")]
+            (case lv
+              "Exit Audit"    (render-exit-audit-view! bt-res lower-h)
+              "Trade Log"     (render-trade-log-view! st bs bt-res lower-h)
+              "Stop Ablation" (render-stop-ablation-view! st lower-h)
+              ;; Default: "Drawdown"
+              (when (begin-plot-axes "Drawdown (%)" -1.0 lower-h "UTC Time" "%" true false)
+                (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
+                (end-plot))))))
       (finally (end-child)))))
 
 ;; ---------- Fullscreen Animated Chart Screensaver ----------

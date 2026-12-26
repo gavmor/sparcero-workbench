@@ -83,3 +83,32 @@
    {:label "Win Rate" :value (if-let [w (:win-rate-pct kpis)] (format "{:.1f}%" (double w)) "N/A")}
    {:label "Trades"   :value (format-trades-value kpis)}
    {:label "Fills"    :value (str (long (or (:fill-count kpis) 0)))}])
+
+(defn- fmt-num-or-na [fmt-str v]
+  (if (number? v)
+    (format fmt-str (double v))
+    "N/A"))
+
+(defn project-survival-kpi-rows
+  "Wave 3 (O6, E9/E10, Gap #9): 2-row (7x2) Pain-First Survival + Edge/Robustness KPI strip.
+   Row 1 surfaces tail/pain metrics (Max DD, MAR, Underwater, Max Streak, Worst R, Gap Stops, Fills).
+   Row 2 surfaces edge metrics (Return, Sharpe ann., Avg R, Total R, PF, Exp -10pt Win%, Trades).
+   All undefined ratios (0-trade / no-1R) project 'N/A', never NaN/Inf (Law 6)."
+  [kpis risk-audit]
+  (let [worst-r   (or (:worst-r risk-audit) (:worst-r kpis))
+        gap-stops (long (or (:gap-through-stops risk-audit) 0))]
+    {:row1 [{:label "Max DD"     :value (format "-{:.2f}%" (double (or (:max-drawdown-pct kpis) 0.0)))}
+            {:label "MAR"        :value (fmt-num-or-na "{:.2f}" (:mar kpis))}
+            {:label "Underwater" :value (format "{:.0f}%" (double (or (:pct-bars-underwater kpis) 0.0)))}
+            {:label "Max Streak" :value (str (long (or (:max-consec-losses kpis) 0)))}
+            {:label "Worst R"    :value (fmt-num-or-na "{:+.2f}R" worst-r)}
+            {:label "Gap Stops"  :value (str gap-stops)}
+            {:label "Fills"      :value (str (long (or (:fill-count kpis) 0)))}]
+     :row2 [{:label "Return"       :value (format "{:+.2f}%" (double (or (:total-return-pct kpis) 0.0)))}
+            {:label (format-sharpe-label (:annualization-factor kpis))
+             :value (fmt-num-or-na "{:.2f}" (:sharpe kpis))}
+            {:label "Avg R"        :value (fmt-num-or-na "{:+.2f}R" (:avg-r kpis))}
+            {:label "Total R"      :value (fmt-num-or-na "{:+.2f}R" (:total-r kpis))}
+            {:label "PF"           :value (fmt-num-or-na "{:.2f}" (:profit-factor kpis))}
+            {:label "Exp(-10pt W)" :value (fmt-num-or-na "{:+.2f}R" (:expectancy-r-minus-10pt-win kpis))}
+            {:label "Trades"       :value (format-trades-value kpis)}]}))

@@ -309,6 +309,51 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest o6-backtest-risk-core-drawer-and-ablation-test
+  (testing "Wave 3 (O6): Backtest tab exposes Risk Summary Pill, collapsible Risk Core drawer, 2-row survival KPIs, and Lower View switcher (Exit Audit, Trade Log, Stop Ablation)"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+        (testing "Collapsed default state shows summary pill and 2-row survival KPIs"
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Risk Core") "Expected collapsible Risk Core toggle")
+            (is (contains? labels "Lower View") "Expected Lower View switcher")
+            (is (contains? labels "MAR") "Expected MAR in Row 1 survival KPI strip")
+            (is (contains? labels "Underwater") "Expected Underwater in Row 1 survival KPI strip")
+            (is (contains? labels "Max Streak") "Expected Max Streak in Row 1 survival KPI strip")
+            (is (contains? labels "Exp(-10pt W)") "Expected Exp(-10pt W) in Row 2 edge KPI strip")
+            (is (seq (at/visible-labels-matching ctx ["Risk: No Stop | 100% Eq | DoF 0"]))
+                "Expected default 1-line Risk Summary Pill")))
+
+        (testing "Opening Risk Core drawer and enabling ATR stop + 1R sizing updates summary pill"
+          (at/toggle-risk-core! ctx)
+          (is (contains? (at/visible-labels ctx) "Stop") "Expected Stop selector inside open Risk Core drawer")
+          (is (contains? (at/visible-labels ctx) "Sizing") "Expected Sizing selector inside open Risk Core drawer")
+          (at/select-risk-stop! ctx "ATR")
+          (at/select-risk-sizing! ctx "Risk % (1R)")
+          (is (seq (at/visible-labels-matching ctx ["2.0xATR (HL)" "1.0%R (Cap 25%)" "DoF 1"]))
+              (str "Expected updated summary pill for ATR + 1R sizing; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Risk:"])))))
+
+        (testing "Switching Lower View to Exit Audit, Trade Log, and Stop Ablation renders each view cleanly"
+          (at/select-lower-view! ctx "Exit Audit")
+          (is (seq (at/visible-labels-matching ctx ["Audit: Gap Stops="]))
+              "Expected Exit Audit summary line")
+
+          (at/select-lower-view! ctx "Trade Log")
+          (is (contains? (at/visible-labels ctx) "Trade Filter")
+              "Expected Trade Filter selector inside Trade Log view")
+
+          (at/select-lower-view! ctx "Stop Ablation")
+          (is (seq (at/visible-labels-matching ctx ["Phantom (No Stop)"]))
+              "Expected Phantom (No Stop) row in Stop Ablation table")
+          (is (seq (at/visible-labels-matching ctx ["EOD-Close Stop"]))
+              "Expected EOD-Close Stop row in Stop Ablation table")
+          (is (seq (at/visible-labels-matching ctx ["Intraday H/L Stop"]))
+              "Expected Intraday H/L Stop row in Stop Ablation table"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

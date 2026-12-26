@@ -133,27 +133,27 @@
 
    {:name      "pod/lyop-e103-naked-signal-timed-eod-exit"
     :source    "LYoP E103 (01:46-02:53, 06:33) — Michael & Dave: naked signal smoke test with timed/EOD exit"
-    :status    :gap
-    :gaps      [{:id 7 :code :gap/timed-and-eod-flat-exit
-                 :summary "No timed bar-count exit or intraday EOD flat-out; open positions carry across days"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (two-day-intraday-candles)}
                 {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
                 {:type :exp/set-execution :patch {:eod-flat? true :max-hold-bars 3}}
                 {:type :exp/run}]
-    ;; GAP #7: step-bar ignores :eod-flat? and :max-hold-bars, holding indefinitely across day boundary
+    ;; REPRESENTABLE (Wave 3 O6 closed Gap #7): max-hold-bars=3 closes position cleanly with :time-exit
     :expect    (fn [s]
-                 (let [trades (get-in s [:last-result :trades])]
-                   (and (= 1 (count trades))
-                        (= :buy (:side (first trades)))
-                        (not-any? #(= :sell (:side %)) trades))))}
+                 (let [trades (get-in s [:last-result :trades])
+                       sells  (filter #(= :sell (:side %)) trades)]
+                   (and (pos? (count sells))
+                        (every? #(= :time-exit (:exit-reason %)) sells)
+                        (pos? (get-in s [:last-result :kpis :closed-trade-count])))))}
 
    {:name      "pod/lyop-e103-mae-mfe-and-atr-normalization"
     :source    "LYoP E103 (03:53-06:33, 15:10) — Dave & Michael: $10->$9->$12->$11 MAE/MFE normalized by ATR"
     :status    :gap
     :gaps      [{:id 2 :code :gap/mae-mfe-and-atr-normalization
-                 :summary "No ATR transducer and no per-trade :mae / :mfe / :atr-at-entry excursion tracking"}]
+                 :summary "No per-trade :mae / :mfe / :atr-at-entry excursion tracking (Wilder ATR added in O6)"}]
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
@@ -173,9 +173,8 @@
 
    {:name      "pod/lyop-e103-phantom-stop-volatility-sizing"
     :source    "LYoP E103 (11:39-16:33) — Dave: size by 1-ATR stop risk without enforcing stop during playout"
-    :status    :gap
-    :gaps      [{:id 6 :code :gap/risk-based-and-phantom-stop-sizing
-                 :summary "Only flat position-pct of cash exists; no 1R risk sizing or phantom-stop sizing mode"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
@@ -185,11 +184,16 @@
                                                   :stop-atr 1.0 :enforce-stop? false}}
                 {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
                 {:type :exp/run}]
-    ;; GAP #6: step-bar ignores :sizing-mode/:risk-pct and spends 100% of $10,000 cash instead of 1R risk budget
+    ;; REPRESENTABLE (Wave 3 O6 closed Gap #6): bar-0 TR=0.4 -> 1% of $10k ($100) / 0.4 = 250 shares ($2,500 spent),
+    ;; and phantom stop never stops out on bar 1's $9.00 dip (0 sells)
     :expect    (fn [s]
-                 (let [entry (first (get-in s [:last-result :trades]))
-                       spent (* (:qty entry) (:price entry))]
-                   (< (cpp/fabs (- 10000.0 spent)) 1e-4)))}
+                 (let [trades (get-in s [:last-result :trades])
+                       entry  (first trades)
+                       spent  (* (:qty entry) (:price entry))]
+                   (and (= 1 (count trades))
+                        (= :buy (:side entry))
+                        (< (cpp/fabs (- 2500.0 spent)) 1e-4)
+                        (< (cpp/fabs (- 100.0 (double (:initial-r entry)))) 1e-4))))}
 
    {:name      "pod/lyop-e103-mae-stop-sweep-shortcut"
     :source    "LYoP E103 (22:35-24:53) — Dave: single-pass MAE stop-sweep report (Profit, % Stopped, Win Rate)"
@@ -228,23 +232,29 @@
 
    {:name      "pod/lyop-e103-mar-r-multiples-and-time-underwater"
     :source    "LYoP E103 (26:55, 39:16-40:16) & BST Ep. 037/Davey — MAR, Profit Factor, Avg R, Loss Streak, DD duration"
-    :status    :gap
-    :gaps      [{:id 9 :code :gap/mar-pf-r-streak-dd-duration-kpis
-                 :summary "compute-kpis lacks :mar, :profit-factor, :avg-r, :total-r, :max-consec-losses, :max-dd-bars"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+                {:type :exp/set-execution :patch {:risk {:atr-win 14 :eval-mode :intraday-hl
+                                                         :stop [:none] :target [:none]
+                                                         :sizing [:risk-r 0.01 {:phantom [:atr 2.0] :max-notional-pct 1.0}]
+                                                         :exit {:max-hold-bars nil :eod-flat [:none]}}}}
                 {:type :exp/run}]
-    ;; GAP #9: current KPIs include :max-drawdown-pct but omit MAR, Profit Factor, R-multiples, streak & DD duration
+    ;; REPRESENTABLE (Wave 3 O6 closed Gap #9): survival KPIs, R-multiples, streak, DD duration, and attribution populated
     :expect    (fn [s]
-                 (let [kpis (get-in s [:last-result :kpis])]
+                 (let [res  (:last-result s)
+                       kpis (:kpis res)]
                    (and (m/finite-num? (:max-drawdown-pct kpis))
-                        (nil? (:mar kpis))
-                        (nil? (:profit-factor kpis))
-                        (nil? (:avg-r kpis))
-                        (nil? (:max-consec-losses kpis))
-                        (nil? (:max-dd-bars kpis)))))}
+                        (m/finite-num? (:avg-r kpis))
+                        (m/finite-num? (:total-r kpis))
+                        (m/finite-num? (:expectancy-r-minus-10pt-win kpis))
+                        (integer? (:max-consec-losses kpis))
+                        (integer? (:max-dd-bars kpis))
+                        (m/finite-num? (:pct-bars-underwater kpis))
+                        (seq (:exit-attribution res)))))}
 
    {:name      "pod/lyop-e103-excursion-timestamps-ordering"
     :source    "LYoP E103 (36:47-39:16, 40:27) — Dave: scalar MAE/MFE lack timestamps for stop-vs-target ordering"
@@ -461,27 +471,36 @@
 
    {:name      "pod/bst-ep037-stop-types-intraday-vs-eod"
     :source    "BST Ep. 037 — Cesar Alvarez: %/ATR/trailing stops with intraday-touch vs EOD-close evaluation"
-    :status    :gap
-    :gaps      [{:id 4 :code :gap/stop-loss-and-target-orders
-                 :summary "No stop-loss (% / ATR / trailing) or profit-target execution (intraday vs EOD-close eval)"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (intraday-stop-shakeout-candles)}
                 {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
                 {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0
                                                   :stop {:kind :pct :value 5.0 :eval :intraday}}}
+                {:type :exp/run}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0
+                                                  :stop {:kind :pct :value 5.0 :eval :eod}}}
                 {:type :exp/run}]
-    ;; GAP #4: bar 2 drops -8% intraday (l=92.0) past the 5% stop, yet step-bar never exits (still 1 buy trade)
+    ;; REPRESENTABLE (Wave 3 O6 closed Gap #4): intraday stop exits on bar 2 (l=92<=95) at 95.0 with :stop,
+    ;; whereas EOD-close stop survives bar 2 (c=99>95) and rides recovery to 105.0
     :expect    (fn [s]
-                 (let [trades (get-in s [:last-result :trades])]
-                   (and (= 1 (count trades))
-                        (= :buy (:side (first trades))))))}
+                 (let [intra-tr   (get-in s [:prev-result :trades])
+                       intra-sell (first (filter #(= :sell (:side %)) intra-tr))
+                       eod-tr     (get-in s [:last-result :trades])
+                       eod-sells  (filter #(= :sell (:side %)) eod-tr)]
+                   (and (some? intra-sell)
+                        (= :stop (:exit-reason intra-sell))
+                        (< (cpp/fabs (- 95.0 (double (:price intra-sell)))) 1e-4)
+                        (empty? eod-sells)
+                        (> (get-in s [:last-result :kpis :total-return-pct])
+                           (get-in s [:prev-result :kpis :total-return-pct])))))}
 
    {:name      "pod/bst-ep003-overnight-gap-through-stop"
     :source    "BST Ep. 003 & Ep. 130 — Cesar Alvarez: overnight gap-down must fill stop at gap open, not stop price"
-    :status    :gap
-    :gaps      [{:id 5 :code :gap/overnight-gap-stop-slippage
-                 :summary "No gap-through-stop fill clamping to opening print (:o) when open breaches stop"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (overnight-gap-down-candles)}
@@ -489,10 +508,18 @@
                 {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0
                                                   :stop {:kind :pct :value 4.0 :eval :intraday}}}
                 {:type :exp/run}]
-    ;; GAP #5: series suffers >10% overnight gap drawdown on bar 6 (open 93.28), but no gap-stop exit occurs
+    ;; REPRESENTABLE (Wave 3 O6 closed Gap #5): bar 6 gaps open at 93.28 <= 96.576 stop ->
+    ;; fills at gap open 93.28 (never 96.576), tags :gap-stop, R < -1.0, and logs risk-audit warning
     :expect    (fn [s]
-                 (and (> (get-in s [:last-result :kpis :max-drawdown-pct]) 10.0)
-                      (= 1 (get-in s [:last-result :kpis :trade-count]))))}
+                 (let [res   (:last-result s)
+                       sell  (first (filter #(= :sell (:side %)) (:trades res)))
+                       audit (:risk-audit res)]
+                   (and (some? sell)
+                        (= :gap-stop (:exit-reason sell))
+                        (< (cpp/fabs (- 93.28 (double (:price sell)))) 1e-4)
+                        (< (double (:realized-r sell)) -1.0)
+                        (= 1 (:gap-through-stops audit))
+                        (some #(= :gap-through-stops (:code %)) (:warnings res)))))}
 
    {:name      "pod/bst-ep060-walk-forward-is-oos-and-wfe"
     :source    "BST Ep. 060 — Robert Pardo: rolling IS->OOS Walk-Forward Optimization & WFE degradation score"

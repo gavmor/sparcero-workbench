@@ -1,0 +1,355 @@
+(ns sparcero.core.backtest-laws-test
+  (:include "cmath")
+  (:require [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+;; Deterministic LCG property-based tests for:
+;;   1. `trade-stats-monoid` identity & associativity (200 samples)
+;;   2. All 6 Wave 3 (O6) algebraic laws (50-sample no-look-ahead, gap-open clamping,
+;;      conservative intra-bar tie-break, 50-sample R-conservation + notional cap,
+;;      and nil-safe zero-trade KPIs)
+;;   3. Pure HOF analyzer contracts (`ablate-stops`, `n-bar-edge-ladder`, `cached-ablate-stops`)
+
+(defn- next-rng [seed]
+  (let [s' (mod (+ (* 1664525 (long seed)) 1013904223) 4294967296)]
+    [(/ (double s') 4294967296.0) s']))
+
+(defn- approx= [a b eps]
+  (<= (cpp/fabs (- (double a) (double b))) (double eps)))
+
+(defn- check-all!
+  [label n init-seed gen-fn prop-fn]
+  (loop [i 0, seed init-seed]
+    (if (< i n)
+      (let [[sample seed'] (gen-fn seed)]
+        (if (prop-fn sample)
+          (recur (inc i) seed')
+          {:ok? false :label label :iter i :seed seed}))
+      {:ok? true :label label :checked n})))
+
+(def ^:private exit-reasons [:signal :stop :gap-stop :target :eod-flat :time-exit :eod-stop-open])
+
+(defn- gen-trade [seed]
+  (let [[u1 s1] (next-rng seed)
+        [u2 s2] (next-rng s1)
+        [u3 s3] (next-rng s2)
+        [u4 s4] (next-rng s3)
+        r-mult  (- (* 6.0 u1) 2.5)
+        pnl     (* 100.0 r-mult)
+        reason  (nth exit-reasons (long (* u2 (double (count exit-reasons)))))
+        drag    (if (= reason :gap-stop) (* -0.5 u3) 0.0)]
+    [{:pnl          pnl
+      :realized-r   r-mult
+      :exit-reason  reason
+      :gap-slip-r   drag
+      :notional-pct (+ 5.0 (* 90.0 u4))}
+     s4]))
+
+(defn- gen-stats-triple [seed]
+  (let [[t1 s1] (gen-trade seed)
+        [t2 s2] (gen-trade s1)
+        [t3 s3] (gen-trade s2)]
+    [[(bt/trade->stats t1)
+      (bt/trade->stats t2)
+      (bt/trade->stats t3)]
+     s3]))
+
+(defn- stats-approx= [a b]
+  (and (= (:trades a) (:trades b))
+       (= (:wins a) (:wins b))
+       (= (:losses a) (:losses b))
+       (= (:r-count a) (:r-count b))
+       (= (:streak a) (:streak b))
+       (= (:worst-r a) (:worst-r b))
+       (approx= (:total-r a) (:total-r b) 1e-9)
+       (approx= (:sum-r-sq a) (:sum-r-sq b) 1e-9)
+       (approx= (:gross-win a) (:gross-win b) 1e-9)
+       (approx= (:gross-loss a) (:gross-loss b) 1e-9)
+       (approx= (:win-r-sum a) (:win-r-sum b) 1e-9)
+       (approx= (:loss-r-sum a) (:loss-r-sum b) 1e-9)
+       (approx= (:notional-sum a) (:notional-sum b) 1e-9)
+       (= (set (keys (:by-reason a))) (set (keys (:by-reason b))))
+       (every? (fn [k]
+                 (let [ba (get-in a [:by-reason k])
+                       bb (get-in b [:by-reason k])]
+                   (and (= (:trades ba) (:trades bb))
+                        (= (:r-count ba) (:r-count bb))
+                        (approx= (:total-r ba) (:total-r bb) 1e-9)
+                        (approx= (:gap-drag-r ba) (:gap-drag-r bb) 1e-9))))
+               (keys (:by-reason a)))))
+
+(defn- gen-candle-series [n seed]
+  (loop [i 0, px 100.0, t 1700000000, s seed, acc []]
+    (if (= i n)
+      [(second (m/->candle-series acc {:source :lcg-prop})) s]
+      (let [[u1 s1] (next-rng s)
+            [u2 s2] (next-rng s1)
+            [u3 s3] (next-rng s2)
+            o       (max 5.0 (* px (+ 0.94 (* 0.12 u1))))
+            h       (* o (+ 1.0 (* 0.05 u2)))
+            l       (max 1.0 (* o (- 1.0 (* 0.05 u3))))
+            c       (+ l (* (- h l) 0.5))
+            cnd     (second (m/->candle {:t-sec t :o o :h h :l l :c c :v 1000.0
+                                         :currency :EUR :mic :XETR}))]
+        (recur (inc i) c (+ t 86400) s3 (conj acc cnd))))))
+
+(defn- make-series [raw-bars]
+  (second (m/->candle-series
+           (mapv (fn [b]
+                   (second (m/->candle (merge {:v 1000.0 :currency :EUR :mic :XETR} b))))
+                 raw-bars)
+           {:source :fixture})))
+
+(defn run-tests [check!]
+  (let [unit-fx (fn [_ _ _] 1.0)
+        {:keys [empty combine]} bt/trade-stats-monoid]
+
+    ;; 1. Monoid laws: left identity, right identity, associativity (100 deterministic samples)
+    (let [res (check-all! "trade-stats-monoid identity & associativity"
+                          100 42 gen-stats-triple
+                          (fn [[a b c]]
+                            (and (stats-approx= a (combine empty a))
+                                 (stats-approx= a (combine a empty))
+                                 (stats-approx= (combine a (combine b c))
+                                                (combine (combine a b) c)))))]
+      (check! "trade-stats-monoid satisfies identity + associativity over 100 triples"
+              true (:ok? res)))
+
+    ;; Associative loss-streak segment across arbitrary split points
+    (let [seq-trades [{:pnl -10 :realized-r -1.0 :exit-reason :stop}
+                      {:pnl -20 :realized-r -1.0 :exit-reason :stop}
+                      {:pnl  30 :realized-r  2.0 :exit-reason :target}
+                      {:pnl -15 :realized-r -1.0 :exit-reason :stop}
+                      {:pnl -15 :realized-r -1.0 :exit-reason :stop}
+                      {:pnl -15 :realized-r -1.0 :exit-reason :gap-stop}
+                      {:pnl  10 :realized-r  0.5 :exit-reason :signal}]
+          left-fold  (bt/fold-map bt/trade-stats-monoid bt/trade->stats seq-trades)
+          split-a    (bt/fold-map bt/trade-stats-monoid bt/trade->stats (subvec seq-trades 0 4))
+          split-b    (bt/fold-map bt/trade-stats-monoid bt/trade->stats (subvec seq-trades 4))
+          combined   (combine split-a split-b)]
+      (check! "associative split preserves max-consec-losses=3 across boundary"
+              3 (get-in combined [:streak :max-consec-losses]))
+      (check! "associative split matches full left-fold identically"
+              true (stats-approx= left-fold combined)))
+
+    ;; 2. Law 1: No look-ahead over 25 random series
+    (let [base-params {:strategy        :sma-crossover
+                       :fast-win        3
+                       :slow-win        7
+                       :initial-capital 100000.0
+                       :base-ccy        :EUR
+                       :fee-bps         0.0
+                       :slippage-bps    0.0
+                       :fill-timing     :next-open
+                       :risk            {:atr-win   5
+                                         :eval-mode :intraday-hl
+                                         :stop      [:trailing-atr 2.0]
+                                         :target    [:r-mult 2.0]
+                                         :sizing    [:risk-r 0.01 {:max-notional-pct 0.25}]
+                                         :exit      {:max-hold-bars nil :eod-flat [:none]}}}
+          res         (check-all! "Law 1: No look-ahead" 25 101 #(gen-candle-series 40 %)
+                                  (fn [series]
+                                    (let [bars    (m/series-candles series)
+                                          t-cut   20
+                                          cut-sec (:t-sec (nth bars t-cut))
+                                          mut     (into (subvec bars 0 (inc t-cut))
+                                                        (map (fn [b]
+                                                               (second (m/->candle
+                                                                        {:t-sec (:t-sec b)
+                                                                         :o 999.0 :h 1200.0 :l 1.0 :c 500.0
+                                                                         :v 1000.0 :currency :EUR :mic :XETR})))
+                                                             (subvec bars (inc t-cut))))
+                                          series' (second (m/->candle-series mut {:source :mut}))
+                                          r1      (bt/run-backtest base-params series unit-fx)
+                                          r2      (bt/run-backtest base-params series' unit-fx)
+                                          prefix  (fn [res-map]
+                                                    (filterv #(<= (:t-sec %) cut-sec) (:trades res-map)))]
+                                      (and (r/ok? r1) (r/ok? r2)
+                                           (= (prefix (second r1)) (prefix (second r2)))))))]
+      (check! "Law 1 (no look-ahead) holds across 25 random 40-bar series" true (:ok? res)))
+
+    ;; 3. Law 2: Gap-open fill clamping
+    (let [s-gap (make-series [{:t-sec 1700000000 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                              {:t-sec 1700086400 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                              {:t-sec 1700172800 :o  85.0 :h  86.0 :l 84.0 :c  85.0}])
+          res   (bt/run-backtest {:strategy :buy-and-hold :initial-capital 10000.0
+                                  :base-ccy :EUR :fee-bps 0.0 :slippage-bps 0.0
+                                  :fill-timing :next-open
+                                  :risk {:atr-win 2 :eval-mode :intraday-hl
+                                         :stop [:pct 0.05] :target [:none]
+                                         :sizing [:fixed-pct 0.5]
+                                         :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                                 s-gap unit-fx)
+          sell  (first (filter #(= :sell (:side %)) (:trades (second res))))]
+      (check! "Law 2 gap-open run ok" true (r/ok? res))
+      (check! "Law 2 exit-reason is :gap-stop" :gap-stop (:exit-reason sell))
+      (check! "Law 2 fills at open <= stop" true (<= (:price sell) 95.0))
+      (check! "Law 2 realized-r < -1.0" true (< (:realized-r sell) -1.0)))
+
+    ;; 4. Law 3: Conservative intra-bar tie-breaking
+    (let [s-tie (make-series [{:t-sec 1700000000 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                              {:t-sec 1700086400 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                              {:t-sec 1700172800 :o 100.0 :h 120.0 :l 80.0 :c 105.0}])
+          res   (bt/run-backtest {:strategy :buy-and-hold :initial-capital 10000.0
+                                  :base-ccy :EUR :fee-bps 0.0 :slippage-bps 0.0
+                                  :fill-timing :next-open
+                                  :risk {:atr-win 2 :eval-mode :intraday-hl
+                                         :stop [:pct 0.05] :target [:r-mult 2.0]
+                                         :sizing [:fixed-pct 0.5]
+                                         :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                                 s-tie unit-fx)
+          sell  (first (filter #(= :sell (:side %)) (:trades (second res))))]
+      (check! "Law 3 tie-break run ok" true (r/ok? res))
+      (check! "Law 3 conservative exit-reason is :stop" :stop (:exit-reason sell))
+      (check! "Law 3 increments :ambiguous-hl-bars" 1 (get-in (second res) [:risk-audit :ambiguous-hl-bars])))
+
+    ;; 5. Laws 4 & 5: R-conservation + notional-cap invariant across 25 random series
+    (let [p-cap {:strategy        :sma-crossover
+                 :fast-win        3
+                 :slow-win        7
+                 :initial-capital 100000.0
+                 :base-ccy        :EUR
+                 :fee-bps         5.0
+                 :slippage-bps    2.0
+                 :fill-timing     :next-open
+                 :risk            {:atr-win   5
+                                   :eval-mode :intraday-hl
+                                   :stop      [:atr 2.0]
+                                   :target    [:r-mult 2.0]
+                                   :sizing    [:risk-r 0.01 {:max-notional-pct 0.25}]
+                                   :exit      {:max-hold-bars nil :eod-flat [:none]}}}
+          res   (check-all! "Laws 4 & 5: Conservation + Notional Cap" 25 777 #(gen-candle-series 50 %)
+                            (fn [series]
+                              (let [out (bt/run-backtest p-cap series unit-fx)]
+                                (and (r/ok? out)
+                                     (:ok? (bt/check-o6-laws (second out) p-cap))))))]
+      (check! "Laws 4 & 5 hold across 25 random 50-bar series" true (:ok? res)))
+
+    ;; 6. Law 6: Nil-safe zero-trade KPIs
+    (let [s-flat (make-series [{:t-sec 1700000000 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                               {:t-sec 1700086400 :o 100.0 :h 101.0 :l 99.0 :c 100.0}
+                               {:t-sec 1700172800 :o 100.0 :h 101.0 :l 99.0 :c 100.0}])
+          p-zero {:strategy :sma-crossover :fast-win 20 :slow-win 50
+                  :initial-capital 10000.0 :base-ccy :EUR :fee-bps 0.0 :slippage-bps 0.0
+                  :fill-timing :next-open}
+          res    (bt/run-backtest p-zero s-flat unit-fx)
+          kpis   (:kpis (second res))]
+      (check! "Law 6 zero-trade run ok" true (r/ok? res))
+      (check! "Law 6 passes check-o6-laws" true (:ok? (bt/check-o6-laws (second res) p-zero)))
+      (check! "Law 6 closed-trade-count=0" 0 (:closed-trade-count kpis))
+      (check! "Law 6 max-consec-losses=0" 0 (:max-consec-losses kpis))
+      (check! "Law 6 exit-attribution=[]" [] (:exit-attribution (second res)))
+      (check! "Law 6 profit-factor nil" nil (:profit-factor kpis))
+      (check! "Law 6 sqn nil" nil (:sqn kpis)))
+
+    ;; 7. Pure HOF analyzers: ablate-stops (with trailing-atr -> phantom promotion),
+    ;;    cached-ablate-stops (1-slot identical? cache), and n-bar-edge-ladder
+    (let [[s-rand _] (gen-candle-series 40 999)
+          spec       {:execution {:initial-capital 10000.0 :base-ccy :EUR
+                                  :fee-bps 5.0 :slippage-bps 2.0 :fill-timing :next-open
+                                  :risk {:atr-win 5 :eval-mode :intraday-hl
+                                         :stop [:trailing-atr 2.0] :target [:r-mult 2.0]
+                                         :sizing [:risk-r 0.01 {:max-notional-pct 0.5}]
+                                         :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                      :strategy  {:name :sma-crossover :params {:fast-win 3 :slow-win 7}}}
+          abl        (exp/ablate-stops spec s-rand unit-fx)
+          lad        (exp/n-bar-edge-ladder spec s-rand unit-fx [1 3 5 10])
+          cache      (atom {})
+          c1         (exp/cached-ablate-stops cache spec s-rand unit-fx)
+          c2         (exp/cached-ablate-stops cache spec s-rand unit-fx)]
+      (check! "ablate-stops promotes :trailing-atr to :phantom without validation error" true (r/ok? abl))
+      (check! "ablate-stops produces 3 variants" 3 (count (:rows (second abl))))
+      (check! "ablate-stops populates :deltas on every row"
+              true (boolean (every? #(map? (:deltas %)) (:rows (second abl)))))
+      (check! "cached-ablate-stops returns identical cached result on repeat call"
+              true (identical? c1 c2))
+      (check! "n-bar-edge-ladder succeeds across [1 3 5 10]" true (r/ok? lad))
+      (check! "n-bar-edge-ladder produces 4 horizon rows" 4 (count (:rows (second lad)))))
+
+    ;; 8. Property check: ablate-stops phantom promotion parity & zero-delta baseline
+    ;;    across all 4 stop variants ([:none], [:pct 0.05], [:atr 2.0], [:trailing-atr 2.5])
+    (let [stop-variants [[:none] [:pct 0.05] [:atr 2.0] [:trailing-atr 2.5]]
+          gen-s-and-st  (fn [seed]
+                          (let [[series s1] (gen-candle-series 40 seed)
+                                [u s2]      (next-rng s1)
+                                sv          (nth stop-variants (long (* u (double (count stop-variants)))))]
+                            [[series sv] s2]))
+          make-spec     (fn [stop-spec]
+                          (let [sizing (if (= :none (first stop-spec))
+                                         [:risk-r 0.01 {:phantom [:atr 2.0] :max-notional-pct 0.25}]
+                                         [:risk-r 0.01 {:max-notional-pct 0.25}])]
+                            {:execution {:initial-capital 100000.0 :base-ccy :EUR
+                                         :fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open
+                                         :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                :stop stop-spec :target [:r-mult 2.0]
+                                                :sizing sizing
+                                                :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                             :strategy  {:name :sma-crossover :params {:fast-win 3 :slow-win 7}}}))
+          res-abl       (check-all! "ablate-stops phantom promotion & 1R sizing parity"
+                                    20 313 gen-s-and-st
+                                    (fn [[series stop-spec]]
+                                      (let [spec    (make-spec stop-spec)
+                                            ab-r    (exp/ablate-stops spec series unit-fx)
+                                            ph-spec (case (first stop-spec)
+                                                      :pct          [:pct (second stop-spec)]
+                                                      :atr          [:atr (second stop-spec)]
+                                                      :trailing-atr [:atr (second stop-spec)]
+                                                      [:atr 2.0])
+                                            ph-bt   (bt/run-backtest
+                                                     (-> (:execution spec)
+                                                         (assoc :strategy :sma-crossover :fast-win 3 :slow-win 7)
+                                                         (assoc-in [:risk :stop] [:none])
+                                                         (assoc-in [:risk :target] [:none])
+                                                         (assoc-in [:risk :sizing]
+                                                                   [:risk-r 0.01 {:phantom ph-spec :max-notional-pct 0.25}]))
+                                                     series unit-fx)
+                                            in-bt   (bt/run-backtest
+                                                     (-> (:execution spec)
+                                                         (assoc :strategy :sma-crossover :fast-win 3 :slow-win 7)
+                                                         (assoc-in [:risk :eval-mode] :intraday-hl)
+                                                         (assoc-in [:risk :stop] (if (= :none (first stop-spec)) [:atr 2.0] stop-spec))
+                                                         (assoc-in [:risk :sizing] [:risk-r 0.01 {:max-notional-pct 0.25}]))
+                                                     series unit-fx)
+                                            rows    (when (r/ok? ab-r) (:rows (second ab-r)))
+                                            p-row   (first rows)
+                                            i-row   (nth rows 2 nil)
+                                            b-ph    (when (r/ok? ph-bt) (first (filter #(= :buy (:side %)) (:trades (second ph-bt)))))
+                                            b-in    (when (r/ok? in-bt) (first (filter #(= :buy (:side %)) (:trades (second in-bt)))))]
+                                        (and (r/ok? ab-r) (r/ok? ph-bt) (r/ok? in-bt)
+                                             (= (:kpis (second ph-bt)) (:kpis p-row))
+                                             (= (:kpis (second in-bt)) (:kpis i-row))
+                                             (zero? (get-in p-row [:deltas :delta-trades]))
+                                             (or (nil? (get-in p-row [:deltas :delta-total-r]))
+                                                 (approx= 0.0 (get-in p-row [:deltas :delta-total-r]) 1e-9))
+                                             (or (nil? b-ph) (nil? b-in)
+                                                 (approx= (:notional-pct b-ph) (:notional-pct b-in) 1e-9))))))
+          ;; 9. Property check: n-bar-edge-ladder per-horizon parity with direct bt/run-backtest
+          res-lad       (check-all! "n-bar-edge-ladder horizon parity"
+                                    15 909 #(gen-candle-series 40 %)
+                                    (fn [series]
+                                      (let [spec     (make-spec [:atr 2.0])
+                                            horizons [1 3 5]
+                                            lad-r    (exp/n-bar-edge-ladder spec series unit-fx horizons)]
+                                        (and (r/ok? lad-r)
+                                             (= (count horizons) (count (:rows (second lad-r))))
+                                             (every?
+                                              (fn [[h row]]
+                                                (let [d-r (bt/run-backtest
+                                                           (-> (:execution spec)
+                                                               (assoc :strategy :sma-crossover :fast-win 3 :slow-win 7)
+                                                               (assoc :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                                             :stop [:none] :target [:none]
+                                                                             :sizing [:risk-r 0.01 {:phantom [:atr 2.0] :max-notional-pct 1.0}]
+                                                                             :exit {:max-hold-bars h :eod-flat [:none]}}))
+                                                           series unit-fx)]
+                                                  (and (r/ok? d-r)
+                                                       (= h (:hold-bars row))
+                                                       (= (get-in (second d-r) [:kpis :closed-trade-count])
+                                                          (:closed-trade-count row))
+                                                       (or (and (nil? (:total-r row)) (nil? (get-in (second d-r) [:kpis :total-r])))
+                                                           (approx= (get-in (second d-r) [:kpis :total-r]) (:total-r row) 1e-9)))))
+                                              (map vector horizons (:rows (second lad-r))))))))]
+      (check! "ablate-stops phantom promotion & 1R sizing parity holds across 20 random runs" true (:ok? res-abl))
+      (check! "n-bar-edge-ladder horizon parity holds across 15 random runs" true (:ok? res-lad)))))

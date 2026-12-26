@@ -180,22 +180,158 @@
       blk-act
       exp-act])))
 
+;; ---------- Wave 3 (O6) Risk Core Projections (Zero FFI, 1:1 EDN Parity) ----------
+
+(def stop-kind-options       ["None" "Fixed %" "ATR" "Trailing ATR"])
+(def stop-eval-options       ["Intraday H/L" "EOD Close"])
+(def sizing-kind-options     ["Fixed %" "Risk % (1R)"])
+(def eod-flat-options        ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"])
+(def bt-lower-view-options   ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation"])
+(def bt-trade-filter-options ["All" "Gaps" "Worst R"])
+
+(defn studio-state->risk-map
+  "Pure 1:1 projection from Studio Risk Core controls into canonical `:risk` EDN."
+  [st]
+  (let [stop-kind (safe-selected stop-kind-options (or (:risk-stop-kind st) "None"))
+        stop-val  (double (or (:risk-stop-val st) 2.0))
+        eval-lbl  (safe-selected stop-eval-options (or (:risk-eval-mode st) "Intraday H/L"))
+        sz-kind   (safe-selected sizing-kind-options (or (:risk-sizing-kind st) "Fixed %"))
+        risk-pct  (clamp-num (or (:risk-pct st) 1.0) 0.1 10.0)
+        ph-atr    (clamp-num (or (:risk-phantom-atr st) 2.0) 0.5 6.0)
+        cap-pct   (clamp-num (or (:risk-max-notional-pct st) 25.0) 5.0 100.0)
+        tgt-r     (clamp-num (or (:risk-target-r st) 0.0) 0.0 10.0)
+        max-hold  (long (clamp-num (or (:risk-max-hold-bars st) 0.0) 0.0 120.0))
+        eod-lbl   (safe-selected eod-flat-options (or (:risk-eod-flat st) "None"))
+        atr-win   (long (clamp-num (or (:risk-atr-win st) 14.0) 2.0 50.0))
+        stop-spec (case stop-kind
+                    "Fixed %"      [:pct (/ (clamp-num stop-val 0.5 30.0) 100.0)]
+                    "ATR"          [:atr (clamp-num stop-val 0.5 6.0)]
+                    "Trailing ATR" [:trailing-atr (clamp-num stop-val 0.5 6.0)]
+                    [:none])
+        stop-on?  (not= :none (first stop-spec))
+        sz-spec   (if (= "Risk % (1R)" sz-kind)
+                    [:risk-r (/ risk-pct 100.0)
+                     (cond-> {:max-notional-pct (/ cap-pct 100.0)}
+                       (not stop-on?) (assoc :phantom [:atr ph-atr]))]
+                    [:fixed-pct 1.0])
+        has-1r?   (or stop-on? (= :risk-r (first sz-spec)))
+        tgt-spec  (if (and has-1r? (pos? tgt-r)) [:r-mult tgt-r] [:none])
+        eod-spec  (if (= "None" eod-lbl)
+                    [:none]
+                    [:exchange-close (keyword eod-lbl)])]
+    {:atr-win   atr-win
+     :eval-mode (if (= "EOD Close" eval-lbl) :eod-close :intraday-hl)
+     :stop      stop-spec
+     :target    tgt-spec
+     :sizing    sz-spec
+     :exit      {:max-hold-bars (when (pos? max-hold) max-hold)
+                 :eod-flat      eod-spec}}))
+
+(defn risk-summary-pill
+  "Always-visible 1-line Risk Summary Pill above the collapsible Risk Core drawer (E1/E2/E4)."
+  [st]
+  (let [{:keys [eval-mode stop target sizing exit]} (studio-state->risk-map st)
+        [s-tag s-val] stop
+        [t-tag t-val] target
+        [sz-tag sz-f sz-opts] sizing
+        eod-spec (:eod-flat exit)
+        mhb      (:max-hold-bars exit)
+        ev-s     (if (= :eod-close eval-mode) "EOD" "HL")
+        stop-str (case s-tag
+                   :pct          (format "{:.1f}% ({})" (* 100.0 (double s-val)) ev-s)
+                   :atr          (format "{:.1f}xATR ({})" (double s-val) ev-s)
+                   :trailing-atr (format "Trail {:.1f}x ({})" (double s-val) ev-s)
+                   (if-let [ph (and (= :risk-r sz-tag) (:phantom sz-opts))]
+                     (format "Phantom {:.1f}xATR" (double (second ph)))
+                     "No Stop"))
+        tgt-str  (when (= :r-mult t-tag) (format " | {:.1f}R Tgt" (double t-val)))
+        sz-str   (if (= :risk-r sz-tag)
+                   (format " | {:.1f}%R (Cap {:.0f}%)"
+                           (* 100.0 (double sz-f))
+                           (* 100.0 (double (or (:max-notional-pct sz-opts) 1.0))))
+                   " | 100% Eq")
+        ext-str  (str (when mhb (str " | " mhb "b"))
+                      (when (not= :none (first eod-spec))
+                        (str " | Flat " (name (second eod-spec)))))
+        dof      (+ (if (not= :none s-tag) 1 0)
+                    (if (not= :none t-tag) 1 0)
+                    (if mhb 1 0)
+                    (if (not= :none (first eod-spec)) 1 0))]
+    (str "Risk: " stop-str tgt-str sz-str ext-str " | DoF " dof)))
+
 ;; ---------- Backtest Controls Surface ----------
 
 (defn backtest-controls-surface
-  "Structural surface for the Backtest sidebar controls."
+  "Structural surface for the Backtest sidebar controls + collapsible Risk Core drawer
+   + lower-pane view switcher."
   [st]
   (let [rng-cur   (safe-selected range-options (:range st))
         strat-cur (safe-selected strategy-options (:strategy st))
         ft-cur    (safe-selected fill-timing-options (fill-timing->label (:fill-timing st)))
         local?    (= :local (:data-source st))
         has-bt?   (some? (:bt-result st))
+        risk-open? (boolean (:risk-drawer-open? st))
+        stop-kind (safe-selected stop-kind-options (or (:risk-stop-kind st) "None"))
+        stop-on?  (not= "None" stop-kind)
+        eval-cur  (safe-selected stop-eval-options (or (:risk-eval-mode st) "Intraday H/L"))
+        sz-kind   (safe-selected sizing-kind-options (or (:risk-sizing-kind st) "Fixed %"))
+        risk-r?   (= "Risk % (1R)" sz-kind)
+        has-1r?   (or stop-on? risk-r?)
+        eod-cur   (safe-selected eod-flat-options (or (:risk-eod-flat st) "None"))
+        lv-cur    (safe-selected bt-lower-view-options (or (:bt-lower-view st) "Drawdown"))
+        tf-cur    (safe-selected bt-trade-filter-options (or (:bt-trade-filter st) "All"))
         save-desc (if has-bt?
                     (facade/benign :bt-save-edn "Save Result EDN"
                                    {:type :studio/save-result-edn})
                     (facade/disabled-action :bt-save-edn "Save Result EDN" :benign
                                             {:type :studio/save-result-edn}
                                             "Wait for candle data and backtest KPIs before saving."))
+        risk-controls
+        (when risk-open?
+          (cond-> [(facade/selection :bt-risk-stop-kind "Stop" stop-kind-options stop-kind
+                                     {:type :studio/set-risk :key :risk-stop-kind})]
+            stop-on?
+            (into [(facade/bounded-numeric :bt-risk-stop-val
+                                           (if (= "Fixed %" stop-kind) "Stop %" "Stop ATR x")
+                                           (if (= "Fixed %" stop-kind)
+                                             (clamp-num (or (:risk-stop-val st) 5.0) 0.5 30.0)
+                                             (clamp-num (or (:risk-stop-val st) 2.0) 0.5 6.0))
+                                           0.5 (if (= "Fixed %" stop-kind) 30.0 6.0)
+                                           {:type :studio/set-risk :key :risk-stop-val})
+                   (facade/selection :bt-risk-eval-mode "Stop Eval" stop-eval-options eval-cur
+                                     {:type :studio/set-risk :key :risk-eval-mode})])
+
+            true
+            (conj (facade/selection :bt-risk-sizing-kind "Sizing" sizing-kind-options sz-kind
+                                    {:type :studio/set-risk :key :risk-sizing-kind}))
+
+            risk-r?
+            (into [(facade/bounded-numeric :bt-risk-pct "Risk % Eq"
+                                           (clamp-num (or (:risk-pct st) 1.0) 0.1 10.0)
+                                           0.1 10.0 {:type :studio/set-risk :key :risk-pct})
+                   (facade/bounded-numeric :bt-risk-max-notional "Max Notl %"
+                                           (clamp-num (or (:risk-max-notional-pct st) 25.0) 5.0 100.0)
+                                           5.0 100.0 {:type :studio/set-risk :key :risk-max-notional-pct})])
+
+            (and risk-r? (not stop-on?))
+            (conj (facade/bounded-numeric :bt-risk-phantom-atr "Phantom ATR x"
+                                          (clamp-num (or (:risk-phantom-atr st) 2.0) 0.5 6.0)
+                                          0.5 6.0 {:type :studio/set-risk :key :risk-phantom-atr}))
+
+            has-1r?
+            (conj (facade/bounded-numeric :bt-risk-target-r "Target R (0=Off)"
+                                          (clamp-num (or (:risk-target-r st) 0.0) 0.0 10.0)
+                                          0.0 10.0 {:type :studio/set-risk :key :risk-target-r}))
+
+            true
+            (into [(facade/bounded-numeric :bt-risk-max-hold "Max Hold (0=Off)"
+                                           (clamp-num (or (:risk-max-hold-bars st) 0.0) 0.0 120.0)
+                                           0.0 120.0 {:type :studio/set-risk :key :risk-max-hold-bars})
+                   (facade/selection :bt-risk-eod-flat "EOD Flat" eod-flat-options eod-cur
+                                     {:type :studio/set-risk :key :risk-eod-flat})
+                   (facade/bounded-numeric :bt-risk-atr-win "ATR Win"
+                                           (clamp-num (or (:risk-atr-win st) 14.0) 2.0 50.0)
+                                           2.0 50.0 {:type :studio/set-risk :key :risk-atr-win})])))
         controls  (cond->
                     [(facade/selection :bt-range "Range" range-options rng-cur
                                        {:type :studio/select-range})
@@ -225,11 +361,19 @@
                                     {:type :studio/toggle :key :fx-hedged?})
                      (facade/toggle :bt-show-pipeline "Show Pipeline Graph" (:show-pipeline? st)
                                     {:type :studio/toggle :key :show-pipeline?})
+                     (facade/toggle :bt-risk-open "Risk Core" risk-open?
+                                    {:type :studio/toggle :key :risk-drawer-open?})
+                     (facade/selection :bt-lower-view "Lower View" bt-lower-view-options lv-cur
+                                       {:type :studio/select-lower-view})
+                     (facade/selection :bt-trade-filter "Trade Filter" bt-trade-filter-options tf-cur
+                                       {:type :studio/select-trade-filter})
                      (facade/text-input :bt-local-path "CSV / JSONL Path"
                                         (or (:local-file-path st) "")
                                         {:type :studio/set-local-path})
                      (facade/state-changing :bt-load-csv "Load CSV"
                                             {:type :studio/load-local-file})]
+                    risk-open?
+                    (into risk-controls)
                     local?
                     (conj (facade/benign :bt-use-live "Use Live Data"
                                          {:type :studio/use-live-data}))
