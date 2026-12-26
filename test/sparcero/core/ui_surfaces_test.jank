@@ -66,6 +66,8 @@
                                                                   {:total 126 :block-count 6})))
       (check! (str "backtest-controls-surface valid (" label ")")
               [] (facade/check-surface (surf/backtest-controls-surface st)))
+      (check! (str "screensaver-hud-surface valid (" label ")")
+              [] (facade/check-surface (surf/screensaver-hud-surface st)))
       (check! (str "error-modal-surface valid (" label ")")
               [] (facade/check-surface (surf/error-modal-surface st)))))
 
@@ -98,6 +100,12 @@
   ;; 4. ImGui label binding preserves visible label + unique ##id
   (let [inst-surf (surf/instrument-bar-surface base-state)
         go-desc   (surf/control-by-id inst-surf :inst-go)
-        isin-desc (surf/control-by-id inst-surf :inst-isin)]
+        isin-desc (surf/control-by-id inst-surf :inst-isin)
+        top-surf  (surf/top-bar-surface base-state)
+        ss-desc   (surf/control-by-id top-surf :top-screensaver)
+        hud-surf  (surf/screensaver-hud-surface base-state)
+        exit-desc (surf/control-by-id hud-surf :screensaver-exit)]
     (check! "Go button binds ##inst-go" "Go##inst-go" (facade/imgui-label go-desc))
-    (check! "Instrument input binds ##inst-isin" "Instrument##inst-isin" (facade/imgui-label isin-desc))))
+    (check! "Instrument input binds ##inst-isin" "Instrument##inst-isin" (facade/imgui-label isin-desc))
+    (check! "Screensaver button binds ##top-screensaver" "Screensaver##top-screensaver" (facade/imgui-label ss-desc))
+    (check! "Exit Screensaver button binds ##screensaver-exit" "Exit Screensaver##screensaver-exit" (facade/imgui-label exit-desc))))

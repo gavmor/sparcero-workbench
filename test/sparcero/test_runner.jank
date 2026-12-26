@@ -3,6 +3,7 @@
             [sparcero.core.fx-timeseries-test :as fx-ts-test]
             [sparcero.core.model-api-venue-test :as mav-test]
             [sparcero.core.scenarios :as sc]
+            [sparcero.core.screensaver-test :as ss-test]
             [sparcero.core.tape-test :as tape-test]
             [sparcero.core.transport-sm-test :as sm-test]
             [sparcero.core.ui-surfaces-test :as ui-test]))
@@ -26,6 +27,8 @@
     (sm-test/run-tests check!)
     (println "==> ui-facade surface & observation-law tests")
     (ui-test/run-tests check!)
+    (println "==> screensaver state & animation tests")
+    (ss-test/run-tests check!)
     (println "==> wave2 microsecond tape tests")
     (tape-test/run-tests check!)
     (println "==> rfc1 historical fx timeseries tests")

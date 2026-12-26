@@ -81,7 +81,9 @@
                                            {:type :studio/toggle-token-box})
                             (facade/benign :top-toggle-theme
                                            (if dark? "Light" "Dark")
-                                           {:type :studio/toggle-theme})])
+                                           {:type :studio/toggle-theme})
+                            (facade/benign :top-screensaver "Screensaver"
+                                           {:type :studio/enter-screensaver})])
 
                      show-tok?
                      (conj (facade/text-input :top-token-input
@@ -234,6 +236,16 @@
                     true
                     (conj save-desc))]
     (facade/surface nil controls)))
+
+;; ---------- Fullscreen Screensaver HUD Surface ----------
+
+(defn screensaver-hud-surface
+  "Structural surface for the fullscreen animated chart screensaver HUD."
+  [_st]
+  (facade/surface
+   nil
+   [(facade/benign :screensaver-exit "Exit Screensaver"
+                   {:type :studio/exit-screensaver})]))
 
 ;; ---------- Error Modal Surface ----------
 
