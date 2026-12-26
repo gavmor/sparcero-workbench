@@ -1,74 +1,17 @@
 (ns sparcero.core.transport-sm
-  (:require [clojure.string :as str]
-            [sparcero.core.api :as api]
-            [sparcero.core.result :as r]))
+  "Sparcero-specific transport policy & financial KPI projections composed on
+   top of `kit.transport-sm` (cljn-cosmo v0.4.4). Zero atoms, zero sockets."
+  (:require [kit.transport-sm :as ksm]
+            [sparcero.core.api :as api]))
 
-;; Pure effect-returning transport state machine + UI projection invariants.
-;; Zero atoms, zero sockets, zero disk I/O — 100% deterministically unit-testable.
+(def initial-state         ksm/initial-state)
+(def valid-token?          ksm/valid-token?)
+(def project-error-entries ksm/project-error-entries)
+(def project-error-tooltip ksm/project-error-tooltip)
 
-(defn initial-state []
-  {:in-flight {}    ;; slot -> {:handle h :req ... :decoder-fn ... :jsonl? ... :cached ...}
-   :pending   {}    ;; slot -> {:req ... :decoder-fn ... :jsonl? ... :cached ... :started-at ...}
-   :slots     {}    ;; slot -> {:status :ready :data ... :mode ... :error ...}
-   :telemetry {:mode :sample :hits-304 0 :bytes-rx 0}})
-
-(defn- cancel-slot-effects [state slot]
-  (if-let [{:keys [handle]} (get-in state [:in-flight slot])]
-    [[[:net/cancel-and-release handle]]
-     (update state :in-flight dissoc slot)]
-    [[] state]))
-
-(defmulti step-transport (fn [_state [event-type _]] event-type))
-
-(defmethod step-transport :dispatch
-  [state [_ {:keys [slot req decoder-fn sample-fn jsonl? max-jsonl-lines cached token now-sec timeout-ms optional-404?]
-             :or   {timeout-ms 15000}}]]
-  (let [[cancel-fx s1] (cancel-slot-effects state slot)]
-    (if (or (nil? token) (str/blank? token))
-      ;; Offline sample mode: synchronous fallback, zero network effects
-      [(-> s1
-           (update :pending dissoc slot)
-           (assoc-in [:slots slot] {:status :ready
-                                    :data   (when sample-fn (sample-fn))
-                                    :mode   :sample})
-           (assoc-in [:telemetry :mode] :sample))
-       cancel-fx]
-      ;; Live mode: attach ETag if cached and emit :net/start
-      (let [req' (cond-> req
-                   (:etag cached) (assoc-in [:headers "If-None-Match"] (:etag cached)))]
-        [(-> s1
-             (assoc-in [:pending slot] {:req             req'
-                                        :decoder-fn      decoder-fn
-                                        :jsonl?          (boolean jsonl?)
-                                        :max-jsonl-lines max-jsonl-lines
-                                        :optional-404?   (boolean optional-404?)
-                                        :cached          cached
-                                        :started-at      now-sec})
-             (assoc-in [:telemetry :mode] :live))
-         (conj cancel-fx
-               [:net/start {:slot slot :req req' :timeout-ms timeout-ms}])]))))
-
-(defmethod step-transport :started
-  [state [_ {:keys [slot handle req]}]]
-  (let [meta (get-in state [:pending slot])]
-    (if (and meta (= req (:req meta)))
-      [(-> state
-           (update :pending dissoc slot)
-           (assoc-in [:in-flight slot] (assoc meta :handle handle)))
-       []]
-      ;; Superseded before :started arrived -> clean up immediately
-      [state [[:net/cancel-and-release handle]]])))
-
-(defn- sanitize-req
-  "Strips secrets (api_key query param and all auth headers) before storing
-   request metadata for tooltips, modals, or KIT_DEBUG field logs."
-  [req]
-  (when (map? req)
-    {:service (:service req)
-     :url     (:url req)
-     :query   (dissoc (or (:query req) {}) "api_key")}))
-
-(defn- error-hint [status code]
+(defn sparcero-error-hint
+  "Sparcero-specific actionable hint strings for error tooltips & modal."
+  [status code]
   (cond
     (or (= status 401) (= status 403))
     "Check SPARCERO_API_TOKEN (must be a valid bare spk_... key)."
@@ -82,194 +25,32 @@
     (and (number? status) (>= status 500))
     "Upstream Sparcero service error. Try Refresh in a moment."
 
-    (= code :invalid-payload)
-    "Response payload did not match expected schema for this slot."
-
     :else
-    "Check connectivity or TLS CA bundle. Run with KIT_DEBUG=1 for logs."))
+    (ksm/default-error-hint status code)))
 
-(defn- make-error-detail [slot entry {:keys [message code status headers now-sec]}]
-  (let [safe (sanitize-req (:req entry))]
-    {:slot        slot
-     :message     (or message "Unknown network error")
-     :code        (or code :net-error)
-     :status      status
-     :service     (:service safe)
-     :url         (:url safe)
-     :query       (:query safe)
-     :retry-after (get headers "retry-after")
-     :at          now-sec
-     :hint        (error-hint status code)}))
-
-(defmethod step-transport :poll-result
-  [state [_ {:keys [slot handle outcome status headers parsed-body byte-count error now-sec]}]]
-  (let [entry (get-in state [:in-flight slot])]
-    (if (not= handle (:handle entry))
-      ;; Stale handle -> no-op
-      [state []]
-      (let [s1 (update state :in-flight dissoc slot)]
-        (case outcome
-          :complete
-          (cond
-            (= status 304)
-            [(-> s1
-                 (update-in [:telemetry :hits-304] (fnil inc 0))
-                 (assoc-in [:slots slot] {:status :ready
-                                          :data   (get-in entry [:cached :data])
-                                          :mode   :cached}))
-             []]
-
-            (and (= status 404) (:optional-404? entry))
-            [(-> s1
-                 (assoc-in [:slots slot] {:status :not-found
-                                          :data   nil
-                                          :mode   :live}))
-             []]
-
-            :else
-            (let [res (api/decode-status {:status status :headers headers}
-                                         parsed-body
-                                         now-sec
-                                         (:decoder-fn entry))]
-              (if (r/ok? res)
-                (let [data (second res)
-                      etag (get headers "etag")]
-                  [(-> s1
-                       (update-in [:telemetry :bytes-rx] (fnil + 0) (or byte-count 0))
-                       (assoc-in [:slots slot] {:status :ready :data data :mode :live}))
-                   (if etag
-                     [[:cache/put {:slot slot :req (:req entry) :etag etag :data data}]]
-                     [])])
-                (let [err-map (second res)
-                      msg     (or (:msg err-map) (str "HTTP " status))
-                      detail  (make-error-detail slot entry
-                                                 {:message msg
-                                                  :code    (:code err-map)
-                                                  :status  status
-                                                  :headers headers
-                                                  :now-sec now-sec})]
-                  [(-> s1
-                       (assoc-in [:slots slot :error] msg)
-                       (assoc-in [:slots slot :error-detail] detail))
-                   []]))))
-
-          :error
-          (let [msg    (or error "Network request failed")
-                detail (make-error-detail slot entry
-                                          {:message msg
-                                           :code    :net-error
-                                           :status  nil
-                                           :headers {}
-                                           :now-sec now-sec})]
-            [(-> s1
-                 (assoc-in [:slots slot :error] msg)
-                 (assoc-in [:slots slot :error-detail] detail))
-             []])
-
-          :canceled
-          [s1 []]
-
-          :invalid
-          (let [msg    "Invalid HTTP handle"
-                detail (make-error-detail slot entry
-                                          {:message msg
-                                           :code    :invalid-handle
-                                           :status  nil
-                                           :headers {}
-                                           :now-sec now-sec})]
-            [(-> s1
-                 (assoc-in [:slots slot :error] msg)
-                 (assoc-in [:slots slot :error-detail] detail))
-             []]))))))
-
-(defmethod step-transport :clear-errors
-  [state _]
-  [(update state :slots
-           (fn [slots]
-             (into {}
-                   (map (fn [[k v]] [k (dissoc v :error :error-detail)]))
-                   slots)))
-   []])
-
-(defmethod step-transport :shutdown
-  [state _]
-  (let [handles (map :handle (vals (:in-flight state)))]
-    [(-> state
-         (assoc :in-flight {})
-         (assoc :pending {}))
-     (mapv (fn [h] [:net/cancel-and-release h]) handles)]))
-
-;; ---------- Pure UI Projection Invariants (asserted in projection_test.jank) ----------
-
-(defn project-error-entries
-  "Returns a deterministic sorted vector of structured error diagnostics for
-   every slot currently carrying an error. Never includes tokens or api_key."
-  [tx-state]
-  (->> (:slots tx-state)
-       (keep (fn [[slot info]]
-               (when-let [msg (:error info)]
-                 (or (:error-detail info)
-                     {:slot        slot
-                      :message     msg
-                      :code        :net-error
-                      :status      nil
-                      :service     nil
-                      :url         nil
-                      :query       {}
-                      :retry-after nil
-                      :at          nil
-                      :hint        (error-hint nil :net-error)}))))
-       (sort-by (comp str :slot))
-       vec))
-
-(defn project-error-tooltip
-  "Concise multi-line hover tooltip explaining why NET ERROR is displayed."
-  [tx-state]
-  (let [errs (project-error-entries tx-state)
-        n    (count errs)]
-    (when (pos? n)
-      (let [header (str "Network error on " n (if (= n 1) " slot" " slots")
-                        " (click for full details):")
-            lines  (map (fn [{:keys [slot status message]}]
-                          (str "- " (name slot)
-                               (when status (str " [HTTP " status "]"))
-                               ": " message))
-                        (take 5 errs))
-            more   (when (> n 5) [(str "  ... and " (- n 5) " more")])]
-        (str/join "\n" (concat [header] lines more))))))
+(defn step-transport
+  "Delegates slot transitions to `kit.transport-sm/step-transport`, injecting
+   Sparcero's `api/decode-status`, `sparcero-error-hint`, and JSONL metadata."
+  [state [event-type payload :as event]]
+  (if (= :dispatch event-type)
+    (ksm/step-transport
+     state
+     [:dispatch
+      (assoc payload
+             :status-decoder-fn (or (:status-decoder-fn payload) api/decode-status)
+             :error-hint-fn     (or (:error-hint-fn payload) sparcero-error-hint)
+             :meta              (merge (:meta payload)
+                                       {:jsonl?          (boolean (:jsonl? payload))
+                                        :max-jsonl-lines (:max-jsonl-lines payload)}))])
+    (ksm/step-transport state event)))
 
 (defn project-connection-badge
   "Projects the Top Status Bar badge from token + transport state.
    Law 1: When token is absent/blank, NEVER projects :live."
   [token tx-state]
-  (let [has-token? (and (string? token) (not (str/blank? token)))
-        fetching?  (boolean (or (seq (:in-flight tx-state)) (seq (:pending tx-state))))
-        err-count  (count (project-error-entries tx-state))
-        has-err?   (pos? err-count)
-        modes      (set (keep :mode (vals (:slots tx-state))))]
-    (cond
-      fetching?
-      {:kind :fetching :label "FETCHING..." :urgent? true :error-count err-count}
+  (ksm/project-connection-badge token tx-state {:live "LIVE (15m delayed)"}))
 
-      has-err?
-      {:kind        :error
-       :label       (if (> err-count 1)
-                      (str "NET ERROR (" err-count ")")
-                      "NET ERROR")
-       :urgent?     true
-       :error-count err-count}
-
-      (not has-token?)
-      {:kind :sample :label "OFFLINE SAMPLE" :urgent? false :error-count 0}
-
-      (contains? modes :live)
-      {:kind :live :label "LIVE (15m delayed)" :urgent? false :error-count 0}
-
-      (contains? modes :cached)
-      {:kind :cached :label "CACHED" :urgent? false :error-count 0}
-
-      :else
-      {:kind :ready :label "LIVE READY" :urgent? false :error-count 0})))
+;; ---------- Sparcero Financial UI Projection Invariants ----------
 
 (defn project-daily-pct
   "Law 2: Missing or non-positive pcp yields '—' instead of 0.0% or Inf."

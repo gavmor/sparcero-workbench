@@ -1,102 +1,43 @@
 (ns sparcero.shell.transport
-  (:include "net_bridge.hpp")
+  "Sparcero HTTP composition root built on `kit.net` (cljn-cosmo v0.4.4).
+   Injects Sparcero's mock URL rewriter (`SPARCERO_MOCK_BASE_URL`), `yyjson`
+   JSON/JSONL body decoder, and disk ETag cache into `kit.net/client`."
   (:include "json_bridge.hpp")
-  (:include "ctime")
+  (:include "cstdlib")
   (:require [clojure.string :as str]
+            [kit.net :as knet]
+            [sparcero.core.api :as api]
             [sparcero.core.result :as r]
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.venue :as venue]
             [sparcero.shell.cache :as cache])
-  (:refer-global :rename {net.start            net-start
-                          net.poll             net-poll
-                          net.http_status      net-http-status
-                          net.response_headers net-response-headers
-                          net.response_body    net-response-body
-                          net.error_message    net-error-message
-                          net.cancel           net-cancel
-                          net.release          net-release
-                          net.sleep_ms         net-sleep-ms
-                          json.to_edn          json-to-edn
-                          json.jsonl_to_edn    jsonl-to-edn}))
+  (:refer-global :rename {json.to_edn       json-to-edn
+                          json.jsonl_to_edn jsonl-to-edn}))
 
-;; Imperative shell interpreting sparcero.core.transport-sm effects.
-;; Contains ALL net_bridge and json_bridge calls inside private boundary adapters:
-;; - Magic poll integers are translated to keywords immediately.
-;; - Every handle cleanup goes through the `with-net-release` Bracket HOF.
-;; - JSON/JSONL parsing runs ONCE on completion, never per frame.
-
-(defn now-epoch-sec []
-  (double (cpp/std.time cpp/nullptr)))
+(def now-epoch-sec    knet/now-epoch-sec)
+(def with-net-release knet/with-net-release)
+(def decode-poll-code knet/decode-poll-code)
+(def encode-headers   knet/encode-headers)
+(def parse-headers    knet/parse-headers)
 
 (defn getenv-str [k]
   (let [v (cpp/std.getenv k)]
     (when (not= v cpp/nullptr)
       (str v))))
 
-(defn with-net-release
-  "Bracket HOF: executes (f handle) and guarantees (net-release handle) in finally."
-  [handle f]
-  (try
-    (f handle)
-    (finally
-      (net-release handle))))
+(defn- make-mock-rewriter [mock-base]
+  (if (and mock-base (not (str/blank? mock-base)))
+    (fn [url]
+      (let [host-idx (str/index-of url ".sparcero.com/api/1.0")]
+        (if (and host-idx (str/starts-with? url "https://"))
+          (let [svc  (subs url 8 host-idx)
+                tail (subs url (+ host-idx (count ".sparcero.com")))]
+            (str mock-base "/" svc tail))
+          url)))
+    identity))
 
-(defn cancel-and-release! [handle]
-  (with-net-release handle #(net-cancel %)))
-
-(defn decode-poll-code [code]
-  (case code
-    0  :pending
-    1  :complete
-    -1 :error
-    -2 :canceled
-    :invalid))
-
-(defn- url-encode-char [ch]
-  (let [c (int ch)]
-    (if (or (<= 48 c 57) (<= 65 c 90) (<= 97 c 122)
-            (= ch \-) (= ch \_) (= ch \.) (= ch \~) (= ch \,) (= ch \:))
-      (str ch)
-      (format "%{:02X}" c))))
-
-(defn- url-encode [s]
-  (apply str (map url-encode-char (str s))))
-
-(defn encode-url
-  "Serializes {:url :query} into a full URL string, applying optional
-   SPARCERO_MOCK_BASE_URL override (for local loopback integration tests)."
-  [{:keys [url query service]}]
-  (let [mock-base (getenv-str "SPARCERO_MOCK_BASE_URL")
-        base-url  (if (and mock-base (not (str/blank? mock-base)))
-                    (let [idx (str/index-of url "/api/1.0")]
-                      (if idx
-                        (str mock-base "/" (name (or service :api)) (subs url idx))
-                        url))
-                    url)
-        q-str     (when (seq query)
-                    (str/join "&" (map (fn [[k v]]
-                                         (str (url-encode k) "=" (url-encode v)))
-                                       (sort-by first query))))]
-    (if (seq q-str)
-      (str base-url "?" q-str)
-      base-url)))
-
-(defn encode-headers [headers-map]
-  (str/join "\n" (map (fn [[k v]] (str k ": " v)) headers-map)))
-
-(defn parse-headers
-  "Parses raw HTTP header lines into a map with lowercased keys and verbatim values."
-  [raw]
-  (if (str/blank? raw)
-    {}
-    (reduce (fn [acc line]
-              (if-let [idx (str/index-of line ":")]
-                (let [k (str/lower-case (str/trim (subs line 0 idx)))
-                      v (str/trim (subs line (inc idx)))]
-                  (if (seq k) (assoc acc k v) acc))
-                acc))
-            {}
-            (str/split-lines raw))))
+(defn encode-url [req]
+  (knet/encode-url (make-mock-rewriter (getenv-str "SPARCERO_MOCK_BASE_URL")) req))
 
 (defn- sample-jsonl-lines [body max-lines]
   (if (and max-lines (pos? (long max-lines)))
@@ -119,103 +60,44 @@
            nil))
        nil))))
 
-(defn- apply-event! [state-atom event]
-  (let [fx-atom (atom [])]
-    (swap! state-atom
-           (fn [s]
-             (let [[s' fx] (sm/step-transport s event)]
-               (reset! fx-atom fx)
-               s')))
-    @fx-atom))
+(defn- decode-sparcero-body [body entry]
+  (let [m      (:meta entry)
+        parsed (parse-body body (boolean (:jsonl? m)) (:max-jsonl-lines m))]
+    (if (some? parsed)
+      (r/ok parsed)
+      (r/err :json-parse :body "Failed to parse JSON/JSONL response body"))))
 
-(declare run-effects!)
-
-(defn- run-effect! [state-atom cache-dir [fx-type payload]]
-  (case fx-type
-    :net/cancel-and-release
-    (cancel-and-release! payload)
-
-    :cache/put
-    (let [{:keys [slot req etag data]} payload]
-      (cache/put-entry! cache-dir slot req etag data (now-epoch-sec)))
-
-    :net/start
-    (let [{:keys [slot req timeout-ms]} payload
-          method (str/upper-case (name (or (:method req) :get)))
-          handle (net-start method
-                            (encode-url req)
-                            (encode-headers (or (:headers req) {}))
-                            (or (:body req) "")
-                            (int (or timeout-ms 15000)))]
-      (run-effects! state-atom cache-dir
-                    (apply-event! state-atom
-                                  [:started {:slot slot :handle handle :req req}])))))
-
-(defn- run-effects! [state-atom cache-dir effects]
-  (doseq [fx effects]
-    (run-effect! state-atom cache-dir fx)))
+(defn- make-client [cache-dir]
+  (knet/client
+   {:rewrite-url (make-mock-rewriter (getenv-str "SPARCERO_MOCK_BASE_URL"))
+    :decode-body decode-sparcero-body
+    :cache-get   (fn [slot req] (cache/get-entry cache-dir slot req))
+    :cache-put!  (fn [slot req etag data now] (cache/put-entry! cache-dir slot req etag data now))}))
 
 (defn dispatch!
   "Dispatches a request for `slot` using `token` (falls back to `sample-fn` when blank)."
-  [state-atom {:keys [slot req token cache-dir] :as opts}]
-  (let [cached (when (and token (not (str/blank? token)))
-                 (cache/get-entry cache-dir slot req))
-        fx     (apply-event! state-atom
-                             [:dispatch (assoc opts
-                                               :token   token
-                                               :cached  cached
-                                               :now-sec (now-epoch-sec))])]
-    (run-effects! state-atom cache-dir fx)))
+  [state-atom {:keys [cache-dir jsonl? max-jsonl-lines] :as opts}]
+  (let [cli (make-client cache-dir)]
+    ((:dispatch! cli)
+     state-atom
+     (assoc opts
+            :status-decoder-fn (or (:status-decoder-fn opts) api/decode-status)
+            :error-hint-fn     (or (:error-hint-fn opts) sm/sparcero-error-hint)
+            :meta              {:jsonl?          (boolean jsonl?)
+                                :max-jsonl-lines max-jsonl-lines}))))
 
 (defn tick!
   "Non-blocking per-frame / loop poll of all in-flight handles."
   [state-atom cache-dir]
-  (let [now (now-epoch-sec)]
-    (doseq [[slot {:keys [handle jsonl? max-jsonl-lines]}] (:in-flight @state-atom)]
-      (let [outcome (decode-poll-code (net-poll handle))]
-        (when (not= outcome :pending)
-          (let [event
-                (with-net-release handle
-                  (fn [h]
-                    (case outcome
-                      :complete
-                      (let [status  (net-http-status h)
-                            headers (parse-headers (net-response-headers h))
-                            body    (if (or (= status 304) (= status 204)) "" (net-response-body h))]
-                        [:poll-result
-                         {:slot        slot
-                          :handle      h
-                          :outcome     :complete
-                          :status      status
-                          :headers     headers
-                          :parsed-body (when-not (or (= status 304) (= status 204))
-                                         (parse-body body jsonl? max-jsonl-lines))
-                          :byte-count  (count body)
-                          :now-sec     now}])
-
-                      :error
-                      [:poll-result {:slot slot :handle h :outcome :error
-                                     :error (net-error-message h)}]
-
-                      [:poll-result {:slot slot :handle h :outcome outcome}])))]
-            (run-effects! state-atom cache-dir
-                          (apply-event! state-atom event))))))))
+  ((:tick! (make-client cache-dir)) state-atom))
 
 (defn await-all!
-  "Blocking helper strictly for :console binaries (NEVER call inside draw-frame!).
-   Drives tick! until all in-flight requests settle."
+  "Blocking helper strictly for :console binaries (NEVER call inside draw-frame!)."
   [state-atom cache-dir]
-  (loop []
-    (when (seq (:in-flight @state-atom))
-      (tick! state-atom cache-dir)
-      (when (seq (:in-flight @state-atom))
-        (net-sleep-ms 15)
-        (recur)))))
+  ((:await-all! (make-client cache-dir)) state-atom))
 
 (defn clear-errors! [state-atom cache-dir]
-  (run-effects! state-atom cache-dir
-                (apply-event! state-atom [:clear-errors {}])))
+  ((:clear-errors! (make-client cache-dir)) state-atom))
 
 (defn shutdown! [state-atom cache-dir]
-  (run-effects! state-atom cache-dir
-                (apply-event! state-atom [:shutdown])))
+  ((:shutdown! (make-client cache-dir)) state-atom))
