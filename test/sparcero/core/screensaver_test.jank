@@ -1,0 +1,71 @@
+(ns sparcero.core.screensaver-test
+  "Unit tests for pure screensaver lifecycle, fullscreen preservation,
+   OHLC interpolation invariants, playlist construction, and frame projection."
+  (:require [sparcero.core.model :as m]
+            [sparcero.core.sample-data :as sample]
+            [sparcero.core.screensaver :as ss]))
+
+(defn run-tests [check!]
+  ;; 1. Initial state invariants
+  (check! "initial screensaver state valid" true (ss/valid-state? ss/initial-state))
+  (check! "initial screensaver inactive" false (:active? ss/initial-state))
+
+  ;; 2. Enter + arming grace period + activity dismissal + prior-fullscreen preservation
+  (let [s0 (ss/enter ss/initial-state 10.0 false 5)
+        [s1 eff1] (ss/step-lifecycle s0 10.10 9) ;; activity during grace period ignored
+        [s2 eff2] (ss/step-lifecycle s1 10.40 9) ;; past arm-delay-sec -> arms and snapshots seq=9
+        [s3 eff3] (ss/step-lifecycle s2 10.50 9) ;; same seq=9 -> stays active
+        [s4 eff4] (ss/step-lifecycle s3 10.60 10)] ;; seq=10 -> dismisses!
+    (check! "entered state valid and active" true (and (ss/valid-state? s0) (:active? s0)))
+    (check! "grace period ignores input activity" [true false []] [(:active? s1) (:armed? s1) eff1])
+    (check! "arms after arm-delay-sec and snapshots current seq" [true true 9 []] [(:active? s2) (:armed? s2) (:activity-seq s2) eff2])
+    (check! "stays active while activity seq unchanged" [true []] [(:active? s3) eff3])
+    (check! "dismisses on new activity after arming" false (:active? s4))
+    (check! "dismissal flushes input and restores windowed mode"
+            [[:clear-pending-input] [:set-fullscreen false]]
+            eff4))
+
+  ;; 3. Preserves prior-fullscreen=true on exit (never unconditionally leaves fullscreen)
+  (let [s-fs (ss/enter ss/initial-state 2.0 true 1)
+        [s-out eff-out] (ss/exit s-fs)]
+    (check! "exit restores prior-fullscreen=true"
+            [[:clear-pending-input] [:set-fullscreen true]]
+            eff-out)
+    (check! "exit marks screensaver inactive" false (:active? s-out)))
+
+  ;; 4. interpolate-bar preserves OHLC invariants across frac in [0, 1]
+  (let [bar {:t-sec 1000.0 :o 100.0 :h 105.0 :l 97.0 :c 103.0 :v 500.0
+             :sma-fast 101.0 :sma-slow 99.5 :vwap 101.5}
+        prev {:sma-fast 100.0 :sma-slow 99.0 :vwap 100.8}
+        b0  (ss/interpolate-bar bar 0.0 prev)
+        b5  (ss/interpolate-bar bar 0.5 prev)
+        b1  (ss/interpolate-bar bar 1.0 prev)]
+    (check! "interp frac=0 starts at open with zero vol" [100.0 0.0] [(:c b0) (:v b0)])
+    (check! "interp frac=1 reaches full close and vol" [103.0 500.0] [(:c b1) (:v b1)])
+    (check! "interp frac=0.5 satisfies OHLC ordering"
+            true
+            (and (<= (:l b5) (min (:o b5) (:c b5)))
+                 (>= (:h b5) (max (:o b5) (:c b5)))
+                 (> (:v b5) 0.0)
+                 (< (:v b5) 500.0))))
+
+  ;; 5. Playlist builds without duplicate (isin, mic) and projects animating frames + slide cycling
+  (let [sap-cs   (sample/load-sample-candles "DE0007164600" "XETR" "5m")
+        playlist (ss/build-playlist {:current-inst     "DE0007164600 (SAP)"
+                                     :current-isin     "DE0007164600"
+                                     :current-mic      "XETR"
+                                     :current-currency "EUR"
+                                     :current-candles  (m/series-candles sap-cs)
+                                     :fast-win         6
+                                     :slow-win         18})
+        keys-vec (mapv (juxt :isin :mic) playlist)
+        s-run    (ss/enter ss/initial-state 0.0 false 0)
+        f0       (ss/project-frame s-run playlist 0.2)
+        f1       (ss/project-frame s-run playlist 3.5)
+        f2       (ss/project-frame s-run playlist 12.5)]
+    (check! "playlist has all 5 unique preset instruments" 5 (count playlist))
+    (check! "playlist has no duplicate (isin, mic)" (count keys-vec) (count (distinct keys-vec)))
+    (check! "frame 0 is slide 0 (SAP)" [0 "DE0007164600"] [(:slide-idx f0) (:isin f0)])
+    (check! "frame animates head bar over time" true (not= (:last-close f0) (:last-close f1)))
+    (check! "frame window bounded by window-bars" true (<= (count (:visible-bars f1)) (:window-bars s-run)))
+    (check! "frame advances to slide 1 after cycle-sec" 1 (:slide-idx f2))))

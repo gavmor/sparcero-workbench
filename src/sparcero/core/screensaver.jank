@@ -1,0 +1,227 @@
+(ns sparcero.core.screensaver
+  "Pure state machine, playlist builder, and frame projection for Sparcero Studio's
+   fullscreen animated chart screensaver. Zero ImGui/ImPlot/C++ UI calls."
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [sparcero.core.backtest :as bt]
+            [sparcero.core.model :as m]
+            [sparcero.core.sample-data :as sample]))
+
+(def default-cycle-sec 12.0)
+(def default-window-bars 36)
+(def default-arm-delay-sec 0.35)
+
+(def preset-slide-specs
+  [{:label "DE0007164600 (SAP)"  :isin "DE0007164600" :mic "XETR"}
+   {:label "NL0010273215 (ASML)" :isin "NL0010273215" :mic "XAMS"}
+   {:label "FR0000120271 (TTE)"  :isin "FR0000120271" :mic "XPAR"}
+   {:label "GB0009895292 (AZN)"  :isin "GB0009895292" :mic "XLON"}
+   {:label "US0378331005 (AAPL)" :isin "US0378331005" :mic "XETR"}])
+
+(def initial-state
+  {:active?          false
+   :started-at       0.0
+   :prior-fullscreen false
+   :activity-seq     0
+   :armed?           false
+   :arm-delay-sec    default-arm-delay-sec
+   :cycle-sec        default-cycle-sec
+   :window-bars      default-window-bars})
+
+(defn valid-state?
+  "Structural invariant predicate for the `:screensaver` sub-map in `app-state`."
+  [ss]
+  (boolean
+   (and (map? ss)
+        (boolean? (:active? ss))
+        (boolean? (:prior-fullscreen ss))
+        (boolean? (:armed? ss))
+        (m/finite-num? (:started-at ss))
+        (>= (double (:started-at ss)) 0.0)
+        (integer? (:activity-seq ss))
+        (>= (:activity-seq ss) 0)
+        (m/finite-num? (:arm-delay-sec ss))
+        (>= (double (:arm-delay-sec ss)) 0.0)
+        (m/finite-num? (:cycle-sec ss))
+        (pos? (double (:cycle-sec ss)))
+        (integer? (:window-bars ss))
+        (pos? (:window-bars ss)))))
+
+(defn enter
+  "Transitions screensaver to active, recording `now`, `prior-fullscreen`, and
+   initial `activity-seq`. Remains unarmed until `arm-delay-sec` elapses so
+   activating clicks and fullscreen window-manager transitions do not
+   immediately dismiss the screensaver."
+  [ss now prior-fullscreen activity-seq]
+  (assoc ss
+         :active?          true
+         :started-at       (max 0.0 (double now))
+         :prior-fullscreen (boolean prior-fullscreen)
+         :activity-seq     (long activity-seq)
+         :armed?           false))
+
+(defn exit
+  "Exits screensaver and returns `[next-ss effects]` restoring the prior
+   fullscreen state and flushing pending input."
+  [ss]
+  [(assoc ss :active? false :armed? false)
+   [[:clear-pending-input]
+    [:set-fullscreen (boolean (:prior-fullscreen ss))]]])
+
+(defn step-lifecycle
+  "Pure per-frame lifecycle step.
+   Returns `[next-ss effects]` where `effects` is empty while running or
+   contains `[:clear-pending-input]` + `[:set-fullscreen prior]` on dismissal."
+  [ss now cur-activity-seq]
+  (if-not (:active? ss)
+    [ss []]
+    (let [elapsed (- (double now) (double (:started-at ss)))
+          seq-now (long cur-activity-seq)]
+      (cond
+        (not (:armed? ss))
+        (if (>= elapsed (double (:arm-delay-sec ss)))
+          [(assoc ss :armed? true :activity-seq seq-now) []]
+          [ss []])
+
+        (not= seq-now (long (:activity-seq ss)))
+        (exit ss)
+
+        :else
+        [ss []]))))
+
+(defn smoothstep
+  "Cubic Hermite easing clamped to [0.0, 1.0]."
+  [t]
+  (let [x (max 0.0 (min 1.0 (double t)))]
+    (* x x (- 3.0 (* 2.0 x)))))
+
+(defn- lerp [a b t]
+  (+ (double a) (* (double t) (- (double b) (double a)))))
+
+(defn interpolate-bar
+  "Smoothly animates the leading bar from its open toward its full OHLC/volume
+   as `frac` advances across [0.0, 1.0]. Guarantees valid OHLC ordering
+   (`l <= min(o, c) <= max(o, c) <= h`) and non-negative volume."
+  ([bar frac] (interpolate-bar bar frac nil))
+  ([bar frac prev-bar]
+   (let [e  (smoothstep frac)
+         o  (double (:o bar))
+         c  (lerp o (:c bar) e)
+         h  (max o c (lerp o (:h bar) e))
+         l  (min o c (lerp o (:l bar) e))
+         v  (max 0.0 (* e (double (:v bar))))
+         sf (if (and (:sma-fast bar) (:sma-fast prev-bar))
+              (lerp (:sma-fast prev-bar) (:sma-fast bar) e)
+              (:sma-fast bar))
+         ss (if (and (:sma-slow bar) (:sma-slow prev-bar))
+              (lerp (:sma-slow prev-bar) (:sma-slow bar) e)
+              (:sma-slow bar))
+         vw (if (and (:vwap bar) (:vwap prev-bar))
+              (lerp (:vwap prev-bar) (:vwap bar) e)
+              (:vwap bar))]
+     (assoc bar
+            :o o :h h :l l :c c :v v
+            :sma-fast sf :sma-slow ss :vwap vw))))
+
+(defn build-slide
+  "Enriches raw candles with SMA/VWAP indicators into a screensaver slide map,
+   or returns nil when `candles` is empty."
+  [{:keys [label isin mic currency candles fast-win slow-win]
+    :or   {fast-win 6 slow-win 18}}]
+  (when (seq candles)
+    (let [enriched (into []
+                         (bt/indicator-xf {:fast-win (long fast-win)
+                                           :slow-win (long slow-win)})
+                         candles)
+          ccy      (or currency
+                       (some-> (first candles) :currency name)
+                       "EUR")]
+      {:label    (or label isin)
+       :isin     isin
+       :mic      mic
+       :currency ccy
+       :bars     enriched})))
+
+(defn build-playlist
+  "Builds the rotating screensaver slide playlist: starts with the active chart
+   series (when present), followed by the remaining watchlist presets loaded
+   from offline Sparcero fixtures so cycling never blocks on network I/O."
+  [{:keys [current-inst current-isin current-mic current-currency current-candles
+           fast-win slow-win]
+    :or   {fast-win 6 slow-win 18}}]
+  (let [first-slide (when (seq current-candles)
+                      (build-slide {:label    (or current-inst current-isin)
+                                    :isin     current-isin
+                                    :mic      current-mic
+                                    :currency current-currency
+                                    :candles  current-candles
+                                    :fast-win fast-win
+                                    :slow-win slow-win}))
+        seen-key    (when first-slide [(:isin first-slide) (:mic first-slide)])
+        rest-slides (keep (fn [{:keys [label isin mic]}]
+                            (when (not= seen-key [isin mic])
+                              (when-let [cs (sample/load-sample-candles isin mic "5m")]
+                                (let [ccy (or (some-> cs m/series-meta :selected-currency name)
+                                              (some-> (first (m/series-candles cs)) :currency name)
+                                              "EUR")]
+                                  (build-slide {:label    label
+                                                :isin     isin
+                                                :mic      mic
+                                                :currency ccy
+                                                :candles  (m/series-candles cs)
+                                                :fast-win fast-win
+                                                :slow-win slow-win})))))
+                          preset-slide-specs)]
+    (vec (if first-slide
+           (cons first-slide rest-slides)
+           rest-slides))))
+
+(defn project-frame
+  "Projects the current animated chart window and HUD telemetry for `now`
+   seconds against `playlist`. Pure and deterministic."
+  [ss playlist now]
+  (when (seq playlist)
+    (let [dt          (max 0.0 (- (double now) (double (:started-at ss))))
+          cycle-sec   (double (:cycle-sec ss))
+          slide-count (count playlist)
+          cycle-num   (long (cpp/std.floor (/ dt cycle-sec)))
+          slide-idx   (mod cycle-num slide-count)
+          slide-t     (- dt (* (double cycle-num) cycle-sec))
+          progress    (max 0.0 (min 0.999999 (/ slide-t cycle-sec)))
+          slide       (nth playlist slide-idx)
+          bars        (:bars slide)
+          n           (count bars)
+          win         (min n (long (:window-bars ss)))
+          max-adv     (max 0 (- n win))
+          pos         (if (pos? max-adv)
+                        (* progress (double max-adv))
+                        progress)
+          step-i      (if (pos? max-adv) (long (cpp/std.floor pos)) 0)
+          frac        (if (pos? max-adv) (- pos (cpp/std.floor pos)) progress)
+          head-idx    (min (dec n) (+ (dec win) step-i))
+          start-idx   (max 0 (- head-idx (dec win)))
+          prev-bar    (when (pos? head-idx) (nth bars (dec head-idx)))
+          head-bar    (interpolate-bar (nth bars head-idx) frac prev-bar)
+          visible     (conj (subvec bars start-idx head-idx) head-bar)
+          first-c     (double (:c (first visible)))
+          last-c      (double (:c head-bar))
+          chg-pct     (if (pos? first-c)
+                        (* 100.0 (/ (- last-c first-c) first-c))
+                        0.0)
+          bar-w       (if (> (count visible) 1)
+                        (* 0.65 (- (double (:t-sec (second visible)))
+                                   (double (:t-sec (first visible)))))
+                        60.0)]
+      {:slide-idx      slide-idx
+       :slide-count    slide-count
+       :slide-progress progress
+       :label          (:label slide)
+       :isin           (:isin slide)
+       :mic            (:mic slide)
+       :currency       (:currency slide)
+       :visible-bars   visible
+       :bar-width      bar-w
+       :last-close     last-c
+       :change-pct     chg-pct
+       :last-sma-fast  (:sma-fast head-bar)
+       :last-vwap      (:vwap head-bar)})))

@@ -260,6 +260,55 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest screensaver-fullscreen-animated-charts-test
+  (testing "Screensaver mode enters fullscreen animated charts, survives arming grace period, and dismisses cleanly on input activity or Exit button"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (is (contains? (at/visible-labels ctx) "Screensaver")
+            "Expected Screensaver trigger button in top bar")
+
+        ;; Enter screensaver via top-bar action
+        (at/click! ctx "Screensaver")
+        (at/step! ctx 4)
+        (let [labels-ss (at/visible-labels ctx)]
+          (is (contains? labels-ss "Exit Screensaver")
+              (str "Expected Exit Screensaver HUD control; got: " (pr-str labels-ss)))
+          (is (not (contains? labels-ss "Backtest"))
+              "Expected normal workbench tabs hidden during fullscreen screensaver")
+          (is (seq (at/visible-labels-matching ctx ["Slide 1/"]))
+              (str "Expected Slide counter in screensaver HUD; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Slide"])))))
+
+        ;; Step past arm-delay-sec (30 frames @ 60Hz = 0.50s > 0.35s) -> stays active and animates
+        (at/step! ctx 30)
+        (is (contains? (at/visible-labels ctx) "Exit Screensaver")
+            "Expected screensaver to remain active after arming with no user input")
+
+        ;; User input activity (wheel!) dismisses armed screensaver and restores normal workbench UI
+        (at/wheel! ctx nil -2.0)
+        (at/step! ctx 2)
+        (let [labels-restored (at/visible-labels ctx)]
+          (is (contains? labels-restored "Screensaver")
+              (str "Expected normal top bar restored after input dismissal; got: " (pr-str labels-restored)))
+          (is (contains? labels-restored "Explorer")
+              "Expected Explorer tab restored after screensaver dismissal")
+          (is (not (contains? labels-restored "Exit Screensaver"))
+              "Expected screensaver HUD gone after dismissal"))
+        (finally
+          (at/stop-studio! ctx)))))
+
+  (testing "SPARCERO_SCREENSAVER=1 launches directly into fullscreen screensaver and Exit Screensaver restores workbench"
+    (let [ctx (at/start-studio! {:mock? true :env {"SPARCERO_SCREENSAVER" "1"}})]
+      (try
+        (is (contains? (at/visible-labels ctx) "Exit Screensaver")
+            "Expected Studio to start in screensaver mode when SPARCERO_SCREENSAVER=1")
+        (at/click! ctx "Exit Screensaver")
+        (at/step! ctx 2)
+        (is (contains? (at/visible-labels ctx) "Explorer")
+            "Expected Explorer tab restored after clicking Exit Screensaver")
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

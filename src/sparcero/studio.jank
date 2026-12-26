@@ -9,6 +9,7 @@
             [sparcero.core.model :as m]
             [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
+            [sparcero.core.screensaver :as ss]
             [sparcero.core.tape :as tape]
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.ui-surfaces :as surf]
@@ -17,6 +18,11 @@
             [sparcero.shell.components :as ui]
             [sparcero.shell.transport :as tx])
   (:refer-global :rename {ui.set_palette            set-palette!
+                          ui.elapsed_seconds        elapsed-seconds
+                          ui.fullscreen             fullscreen?
+                          ui.set_fullscreen         set-fullscreen!
+                          ui.input_activity_sequence activity-sequence
+                          ui.clear_pending_input    clear-pending-input!
                           ui.viewport_width         viewport-w
                           ui.viewport_height        viewport-h
                           ui.begin_root             begin-root
@@ -147,6 +153,8 @@
     :trades-for-key   nil
     :saved-files      []
     :status-msg       ""
+    ;; Fullscreen animated chart screensaver state
+    :screensaver      ss/initial-state
     ;; Pure transport state machine state
     :tx               (sm/initial-state)})
 
@@ -174,7 +182,8 @@
           (or (nil? candles-data) (m/candle-series? candles-data))
           (or (nil? trades-data) (m/trade-tape? trades-data))
           (or (nil? local-cs) (m/candle-series? local-cs))
-          (or (nil? inst-data) (m/instrument? inst-data))))))
+          (or (nil? inst-data) (m/instrument? inst-data))
+          (ss/valid-state? (:screensaver st))))))
 
 (def app-state (atom initial-studio-state :validator valid-studio-state?))
 
@@ -488,6 +497,8 @@
     "GB0009895292" "XLON"
     "XETR"))
 
+(declare enter-screensaver!)
+
 (defn- ensure-initialized! []
   (when-not (:initialized? @app-state)
     (let [env-tok  (or (tx/getenv-str "SPARCERO_API_TOKEN") "")
@@ -495,6 +506,7 @@
           env-thm  (tx/getenv-str "SPARCERO_THEME")
           env-inst (tx/getenv-str "SPARCERO_INST")
           env-pipe (tx/getenv-str "SPARCERO_PIPELINE")
+          env-ss   (tx/getenv-str "SPARCERO_SCREENSAVER")
           dark?    (= "dark" (when env-thm (str/lower-case env-thm)))
           tab-kw   (case (when env-tab (str/lower-case env-tab))
                      "charts"   :charts
@@ -507,6 +519,7 @@
                        (:selected-inst @app-state))
           mic-str  (default-mic-for (first (str/split inst-str #" ")))
           pipe?    (or (= "1" env-pipe) (= "true" env-pipe))
+          ss?      (or (= "1" env-ss) (= "true" (when env-ss (str/lower-case env-ss))))
           files    (cache/list-edn-files "results")]
       (apply-theme! dark?)
       (install-plot-watch!)
@@ -534,7 +547,9 @@
              :show-pipeline? pipe?
              :token env-tok
              :saved-files files)
-      (dispatch-all-data!))))
+      (dispatch-all-data!)
+      (when ss?
+        (enter-screensaver!)))))
 
 ;; ---------- Memoized backtest (runs ONLY when params or candle series change) ----------
 
@@ -783,6 +798,9 @@
       (let [next-dark (not dark?)]
         (apply-theme! next-dark)
         (swap! app-state assoc :dark? next-dark)))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id ts :top-screensaver))
+      (enter-screensaver!))
     (when (:show-token-box? st)
       (when-let [{:keys [value]}
                  (ui/render-text-input! (surf/control-by-id ts :top-token-input) {:width 320.0})]
@@ -1396,6 +1414,117 @@
               (end-table)))))
       (finally (end-child)))))
 
+;; ---------- Fullscreen Animated Chart Screensaver ----------
+
+(def screensaver-playlist-cache (atom nil))
+
+(defn- apply-screensaver-effects! [effects]
+  (doseq [[tag arg] effects]
+    (case tag
+      :clear-pending-input (clear-pending-input!)
+      :set-fullscreen      (set-fullscreen! (boolean arg))
+      nil)))
+
+(defn- enter-screensaver! []
+  (let [st       @app-state
+        cs       (current-candle-series st)
+        candles  (if cs (m/series-candles cs) [])
+        act-ccy  (or (some-> cs m/series-meta :selected-currency name)
+                     (some-> (first candles) :currency name)
+                     "EUR")
+        playlist (ss/build-playlist {:current-inst     (:selected-inst st)
+                                     :current-isin     (selected-isin st)
+                                     :current-mic      (:selected-mic st)
+                                     :current-currency act-ccy
+                                     :current-candles  candles
+                                     :fast-win         (long (:fast-win st))
+                                     :slow-win         (long (:slow-win st))})
+        prior-fs (boolean (fullscreen?))
+        now      (double (elapsed-seconds))]
+    (reset! screensaver-playlist-cache playlist)
+    (set-fullscreen! true)
+    (let [act (long (activity-sequence))]
+      (swap! app-state update :screensaver ss/enter now prior-fs act))))
+
+(defn- exit-screensaver! []
+  (let [[next-ss effects] (ss/exit (:screensaver @app-state))]
+    (reset! screensaver-playlist-cache nil)
+    (swap! app-state assoc :screensaver next-ss)
+    (apply-screensaver-effects! effects)))
+
+(defn- upload-screensaver-buffers! [frame]
+  (ohlc-clear! "ss-price")
+  (named-series-clear! "ss-sma-fast")
+  (named-series-clear! "ss-sma-slow")
+  (named-series-clear! "ss-vwap")
+  (named-series-clear! "ss-vol")
+  (doseq [b (:visible-bars frame)]
+    (let [t (:t-sec b)]
+      (ohlc-push! "ss-price" t (:o b) (:h b) (:l b) (:c b))
+      (named-series-push! "ss-vol" t (:v b))
+      (when-let [sf (:sma-fast b)] (named-series-push! "ss-sma-fast" t sf))
+      (when-let [ssv (:sma-slow b)] (named-series-push! "ss-sma-slow" t ssv))
+      (when-let [vw (:vwap b)]     (named-series-push! "ss-vwap" t vw)))))
+
+(defn- render-screensaver! [st]
+  (let [now              (double (elapsed-seconds))
+        act              (long (activity-sequence))
+        [next-ss effects] (ss/step-lifecycle (:screensaver st) now act)]
+    (when (not= next-ss (:screensaver st))
+      (swap! app-state assoc :screensaver next-ss))
+    (if (seq effects)
+      (do
+        (reset! screensaver-playlist-cache nil)
+        (apply-screensaver-effects! effects))
+      (let [playlist (or @screensaver-playlist-cache
+                         (let [pl (ss/build-playlist {:current-inst    (:selected-inst st)
+                                                      :current-isin    (selected-isin st)
+                                                      :current-mic     (:selected-mic st)
+                                                      :current-candles (current-candles st)
+                                                      :fast-win        (long (:fast-win st))
+                                                      :slow-win        (long (:slow-win st))})]
+                           (reset! screensaver-playlist-cache pl)
+                           pl))
+            frame    (ss/project-frame next-ss playlist now)
+            hud      (surf/screensaver-hud-surface st)]
+        (when frame
+          (upload-screensaver-buffers! frame)
+          (push-font-bold)
+          (text (str (:label frame) "  |  " (:mic frame) "  |  " (:currency frame)))
+          (pop-font)
+          (same-line)
+          (let [chg (double (:change-pct frame))]
+            (if (>= chg 0.0)
+              (text-colored 0.14 0.62 0.34
+                            (format "  {:.2f} {} ({:+.2f}%)"
+                                    (double (:last-close frame)) (:currency frame) chg))
+              (text-colored 0.82 0.24 0.24
+                            (format "  {:.2f} {} ({:+.2f}%)"
+                                    (double (:last-close frame)) (:currency frame) chg))))
+          (same-line)
+          (text-colored 0.50 0.54 0.58
+                        (str "   Slide " (inc (:slide-idx frame)) "/" (:slide-count frame)
+                             "   |   Move mouse or press any key to exit"))
+          (same-line)
+          (when (ui/render-action! (surf/control-by-id hud :screensaver-exit))
+            (exit-screensaver!))
+          (separator)
+          (let [avail-h (max 300.0 (- (content-avail-y) 8.0))
+                price-h (* avail-h 0.68)
+                vol-h   (* avail-h 0.28)]
+            (when (begin-plot-axes (str (:label frame) " (" (:mic frame) " 5m " (:currency frame) ")##ss-main")
+                                   -1.0 price-h "UTC Time" "Price" true false)
+              (plot-ohlc-candles "ss-price" "OHLC" 0.42
+                                 0.16 0.68 0.38 1.0
+                                 0.84 0.24 0.24 1.0)
+              (plot-named-line "ss-sma-fast" "SMA Fast" 0.92 0.58 0.14 1.8)
+              (plot-named-line "ss-sma-slow" "SMA Slow" 0.56 0.36 0.84 1.8)
+              (plot-named-line "ss-vwap" "VWAP" 0.14 0.68 0.68 2.0)
+              (end-plot))
+            (when (begin-plot-axes "Volume##ss-vol" -1.0 vol-h "UTC Time" "Shares" true false)
+              (plot-named-bars "ss-vol" "Volume" (:bar-width frame) 0.28 0.54 0.80 0.72)
+              (end-plot))))))))
+
 ;; ---------- Sokol Frame Callback ----------
 
 (defn draw-frame! []
@@ -1403,20 +1532,23 @@
   (tick-transport!)
   (let [st @app-state]
     (when (begin-root "Sparcero Market Data Workbench")
-      (render-top-bar! st)
-      (render-instrument-selector! st)
-      (let [sync (:sync-tab st)
-            next-tab (ui/nav-tab-bar! "main-tabs" (surf/main-nav-tabs st) sync)]
-        (when next-tab
-          (swap! app-state assoc :active-tab next-tab))
-        (when sync
-          (swap! app-state assoc :sync-tab nil)))
-      (let [st' @app-state]
-        (case (:active-tab st')
-          :explorer (render-explorer-tab! st')
-          :charts   (render-charts-tab! st')
-          :tape     (render-tape-tab! st')
-          :backtest (render-backtest-tab! st'))))
+      (if (get-in st [:screensaver :active?])
+        (render-screensaver! st)
+        (do
+          (render-top-bar! st)
+          (render-instrument-selector! st)
+          (let [sync (:sync-tab st)
+                next-tab (ui/nav-tab-bar! "main-tabs" (surf/main-nav-tabs st) sync)]
+            (when next-tab
+              (swap! app-state assoc :active-tab next-tab))
+            (when sync
+              (swap! app-state assoc :sync-tab nil)))
+          (let [st' @app-state]
+            (case (:active-tab st')
+              :explorer (render-explorer-tab! st')
+              :charts   (render-charts-tab! st')
+              :tape     (render-tape-tab! st')
+              :backtest (render-backtest-tab! st'))))))
     (end-root)))
 
 (defn -main [& _args]
