@@ -1,23 +1,253 @@
 (ns sparcero.core.backtest
   (:include "cmath")
-  (:require [sparcero.core.model :as m]
+  (:require [clojure.string :as str]
+            [sparcero.core.model :as m]
             [sparcero.core.result :as r]))
 
 ;; Pure deterministic backtesting engine shared by sparcero-cli and sparcero-studio.
 ;; - Accepts ONLY validated :sparcero/candle-series (parse, don't validate).
-;; - Factors all stateful indicator transducers through `map-accum-xf` + pure step fns
-;;   (zero JVM interop: pure Clojure ring vector + C++ cmath).
-;; - Factors execution timing through `fill-policies` callback dispatch (:next-open default).
-;; - Adapts Sharpe annualization to observed bar cadence and counts round-trip positions.
-;; - Runs advisory-only split-cliff detection onto the monoidal :warnings envelope.
+;; - Factors all stateful indicator transducers (SMA, EMA, session VWAP, Wilder ATR)
+;;   through `map-accum-xf` + pure step fns (zero JVM interop).
+;; - Models O6 risk controls as closed tagged sum types compiled once before the fold
+;;   into data-directed per-bar closures (zero per-bar tag re-dispatch).
+;; - Enforces zero look-ahead by dataflow: Phase 1 entry sizing receives only `prev-atr`
+;;   (bar t-1's ATR) and open[t]; trailing-ATR ratchets strictly AFTER Phase 2 exit check.
+;; - Reduces closed trades through an explicit monoid for Law 4 (R/attribution
+;;   conservation) and Law 6 (nil-safe zero-trade KPIs).
 
 (def valid-fill-timings #{:next-open :same-close})
+(def valid-eval-modes   #{:intraday-hl :eod-close})
+
+(def default-risk
+  {:atr-win   14
+   :eval-mode :intraday-hl
+   :stop      [:none]
+   :target    [:none]
+   :sizing    [:fixed-pct 1.0]
+   :exit      {:max-hold-bars nil
+               :eod-flat      [:none]}})
+
+;; ---------- Edge Coercion: Legacy / CLI Flat Options -> Canonical :risk ----------
+
+(defn- coerce-stop-spec [raw]
+  (cond
+    (nil? raw)    nil
+    (vector? raw) raw
+    (map? raw)    (let [{:keys [kind value]} raw]
+                    (case kind
+                      :none         [:none]
+                      :pct          [:pct (/ (double (or value 0.0)) 100.0)]
+                      :atr          [:atr (double (or value 0.0))]
+                      :trailing-atr [:trailing-atr (double (or value 0.0))]
+                      [:unknown kind]))
+    :else         [:invalid raw]))
+
+(defn- coerce-eod-flat [raw]
+  (cond
+    (nil? raw)          nil
+    (vector? raw)       raw
+    (true? raw)         [:exchange-close :XETR]
+    (false? raw)        [:none]
+    (keyword? raw)      (if (= :none raw) [:none] [:exchange-close raw])
+    (string? raw)       (let [s (str/trim raw)]
+                          (cond
+                            (or (str/blank? s) (= "none" (str/lower-case s)))
+                            [:none]
+                            (contains? m/exchange-close-schedules (keyword (str/upper-case s)))
+                            [:exchange-close (keyword (str/upper-case s))]
+                            :else
+                            (if-let [n (m/parse-double-str s)]
+                              [:utc-min (long n)]
+                              [:exchange-close (keyword (str/upper-case s))])))
+    (number? raw)       [:utc-min (long raw)]
+    :else               [:invalid raw]))
+
+(defn normalize-risk-opts
+  "Pure boundary coercion: translates canonical `:risk` maps OR legacy flat
+   `:execution` keys (`:stop {:kind ...}`, `:sizing-mode :stop-risk`, `:eod-flat?`,
+   `:max-hold-bars`) into the canonical tagged sum-type `:risk` contract.
+   Explicit flat keys override defaults already present in `:risk`."
+  [{:keys [position-pct risk stop target sizing-mode risk-pct stop-atr
+           enforce-stop? max-notional-pct max-hold-bars eod-flat? eod-flat
+           atr-win eval-mode stop-eval] :as params}]
+  (let [base-pos  (double (or position-pct 1.0))
+        r-in      (or risk {})
+        legacy-ev (or eval-mode
+                      (when (map? stop)
+                        (case (:eval stop)
+                          :intraday    :intraday-hl
+                          :intraday-hl :intraday-hl
+                          :eod         :eod-close
+                          :eod-close   :eod-close
+                          (:eval stop)))
+                      (case stop-eval
+                        :eod          :eod-close
+                        "eod"         :eod-close
+                        :eod-close    :eod-close
+                        "eod-close"   :eod-close
+                        :intraday     :intraday-hl
+                        "intraday"    :intraday-hl
+                        :intraday-hl  :intraday-hl
+                        "intraday-hl" :intraday-hl
+                        nil)
+                      (:eval-mode r-in)
+                      :intraday-hl)
+        stop-vec  (cond
+                    (false? enforce-stop?) [:none]
+                    (some? stop)           (coerce-stop-spec stop)
+                    (some? stop-atr)       [:atr (double stop-atr)]
+                    (some? (:stop r-in))   (:stop r-in)
+                    :else                  [:none])
+        tgt-vec   (cond
+                    (some? target)         (if (vector? target) target [:invalid target])
+                    (some? (:target r-in)) (:target r-in)
+                    :else                  [:none])
+        size-vec  (cond
+                    (= sizing-mode :stop-risk)
+                    (let [frac (/ (double (or risk-pct 1.0)) 100.0)
+                          cap  (double (or max-notional-pct 1.0))
+                          opts (cond-> {:max-notional-pct cap}
+                                 (and (= [:none] stop-vec) (some? stop-atr))
+                                 (assoc :phantom [:atr (double stop-atr)]))]
+                      [:risk-r frac opts])
+                    (some? (:sizing r-in)) (:sizing r-in)
+                    :else [:fixed-pct base-pos])
+        exit-in   (or (:exit r-in) {})
+        mhb       (if (some? max-hold-bars)
+                    max-hold-bars
+                    (:max-hold-bars exit-in))
+        ef-vec    (cond
+                    (some? eod-flat)              (coerce-eod-flat eod-flat)
+                    (some? eod-flat?)             (coerce-eod-flat eod-flat?)
+                    (contains? exit-in :eod-flat) (coerce-eod-flat (:eod-flat exit-in))
+                    :else                         [:none])]
+    {:atr-win   (long (or atr-win (:atr-win r-in) 14))
+     :eval-mode legacy-ev
+     :stop      stop-vec
+     :target    tgt-vec
+     :sizing    size-vec
+     :exit      {:max-hold-bars mhb
+                 :eod-flat      ef-vec}}))
+
+;; ---------- Applicative Risk Validation (Accumulates All Errors in One Pass) ----------
+
+(defn- valid-phantom-spec? [ph]
+  (and (vector? ph)
+       (= 2 (count ph))
+       (contains? #{:atr :pct} (first ph))
+       (m/finite-num? (second ph))
+       (pos? (double (second ph)))
+       (if (= :pct (first ph)) (< (double (second ph)) 1.0) true)))
+
+(defn- defines-r-distance? [stop-spec sizing-spec]
+  (or (and (vector? stop-spec) (not= :none (first stop-spec)))
+      (and (vector? sizing-spec)
+           (= :risk-r (first sizing-spec))
+           (valid-phantom-spec? (get (nth sizing-spec 2 nil) :phantom)))))
+
+(defn risk-dof
+  "Counts active exit/sizing degrees of freedom for anti-overfitting visibility (E2)."
+  [{:keys [stop target exit]}]
+  (+ (if (and (vector? stop) (not= :none (first stop))) 1 0)
+     (if (and (vector? target) (not= :none (first target))) 1 0)
+     (if (some? (:max-hold-bars exit)) 1 0)
+     (if (and (vector? (:eod-flat exit)) (not= :none (first (:eod-flat exit)))) 1 0)))
+
+(defn validate-risk
+  "Applicative validation over canonical `:risk` map: accumulates every independent
+   error into `[:err {:code :invalid-risk :errors [...]}]` in one pass."
+  [{:keys [atr-win eval-mode stop target sizing exit] :as risk}]
+  (let [checks
+        [(if (and (integer? atr-win) (>= atr-win 2) (<= atr-win 250))
+           (r/ok :atr-win)
+           (r/err :invalid-atr-win :atr-win "ATR window must be an integer in [2..250]"))
+
+         (if (contains? valid-eval-modes eval-mode)
+           (r/ok :eval-mode)
+           (r/err :invalid-eval-mode :eval-mode
+                  (str "Unsupported eval-mode: " eval-mode " (expected :intraday-hl or :eod-close)")))
+
+         (if (and (vector? stop)
+                  (case (first stop)
+                    :none         (= 1 (count stop))
+                    :pct          (and (= 2 (count stop)) (m/finite-num? (second stop))
+                                       (pos? (double (second stop))) (< (double (second stop)) 1.0))
+                    :atr          (and (= 2 (count stop)) (m/finite-num? (second stop))
+                                       (pos? (double (second stop))))
+                    :trailing-atr (and (= 2 (count stop)) (m/finite-num? (second stop))
+                                       (pos? (double (second stop))))
+                    false))
+           (r/ok :stop)
+           (r/err :invalid-stop-spec :stop (str "Invalid :stop spec: " (pr-str stop))))
+
+         (cond
+           (not (and (vector? target)
+                     (case (first target)
+                       :none   (= 1 (count target))
+                       :r-mult (and (= 2 (count target)) (m/finite-num? (second target))
+                                    (pos? (double (second target))))
+                       false)))
+           (r/err :invalid-target-spec :target (str "Invalid :target spec: " (pr-str target)))
+
+           (and (= :r-mult (first target)) (not (defines-r-distance? stop sizing)))
+           (r/err :target-requires-r-distance :target
+                  "Target [:r-mult k] requires a positive 1R distance from :stop or :phantom")
+
+           :else (r/ok :target))
+
+         (if-not (and (vector? sizing) (contains? #{:fixed-pct :risk-r} (first sizing)))
+           (r/err :invalid-sizing-spec :sizing (str "Invalid :sizing spec: " (pr-str sizing)))
+           (if (= :fixed-pct (first sizing))
+             (let [p (second sizing)]
+               (if (and (= 2 (count sizing)) (m/finite-num? p) (pos? (double p)) (<= (double p) 1.0))
+                 (r/ok :sizing)
+                 (r/err :invalid-position-pct :sizing "[:fixed-pct p] requires 0 < p <= 1.0")))
+             (let [frac (second sizing)
+                   opts (or (nth sizing 2 nil) {})
+                   cap  (if (contains? opts :max-notional-pct) (:max-notional-pct opts) 1.0)
+                   ph   (:phantom opts)
+                   sub  [(if (and (m/finite-num? frac) (pos? (double frac)) (<= (double frac) 0.25))
+                           (r/ok :risk-frac)
+                           (r/err :invalid-risk-frac :sizing "[:risk-r frac] requires 0 < frac <= 0.25"))
+                         (if (and (m/finite-num? cap) (pos? (double cap)) (<= (double cap) 1.0))
+                           (r/ok :max-notional)
+                           (r/err :invalid-max-notional-pct :sizing ":max-notional-pct must be in (0.0, 1.0]"))
+                         (if (and (= [:none] stop) (not (valid-phantom-spec? ph)))
+                           (r/err :missing-phantom-stop :sizing
+                                  "[:risk-r ...] with :stop [:none] requires valid :phantom ([:atr k] or [:pct p])")
+                           (if (and (some? ph) (not (valid-phantom-spec? ph)))
+                             (r/err :invalid-phantom-stop :sizing (str "Invalid :phantom spec: " (pr-str ph)))
+                             (r/ok :phantom)))]]
+               sub)))
+
+         (let [mhb (:max-hold-bars exit)]
+           (if (or (nil? mhb) (and (integer? mhb) (pos? mhb)))
+             (r/ok :max-hold-bars)
+             (r/err :invalid-max-hold-bars :exit ":max-hold-bars must be nil or a positive integer")))
+
+         (let [ef (:eod-flat exit)]
+           (if (and (vector? ef)
+                    (case (first ef)
+                      :none           (= 1 (count ef))
+                      :utc-min        (and (= 2 (count ef)) (integer? (second ef))
+                                           (<= 0 (second ef) 1439))
+                      :exchange-close (and (= 2 (count ef))
+                                           (contains? m/exchange-close-schedules (second ef)))
+                      false))
+             (r/ok :eod-flat)
+             (r/err :invalid-eod-flat :exit (str "Invalid :eod-flat spec: " (pr-str ef)))))]
+        flat-checks (vec (mapcat #(if (and (vector? %) (vector? (first %))) % [%]) checks))
+        errs        (vec (keep #(when (r/err? %) (second %)) flat-checks))]
+    (if (seq errs)
+      [:err {:code :invalid-risk :field :risk :msg (str/join "; " (map :msg errs)) :errors errs}]
+      (r/ok risk))))
 
 (defn validate-params
   [{:keys [initial-capital base-ccy fee-bps slippage-bps strategy fill-timing] :as params}
    candle-series]
   (let [ccy    (m/norm-ccy-kw base-ccy)
-        timing (or fill-timing :next-open)]
+        timing (or fill-timing :next-open)
+        risk   (normalize-risk-opts params)]
     (cond
       (not (m/candle-series? candle-series))
       (r/err :invalid-candle-series :candles
@@ -41,17 +271,20 @@
              (str "Unsupported fill-timing: " timing " (expected :next-open or :same-close)"))
 
       :else
-      (r/ok (merge {:fee-bps      0.0
-                    :slippage-bps 0.0
-                    :position-pct 1.0
-                    :fx-hedged?   false
-                    :fill-timing  :next-open
-                    :fast-win     10
-                    :slow-win     30
-                    :z-band       0.01}
-                   (assoc params
-                          :base-ccy    ccy
-                          :fill-timing timing))))))
+      (r/rmap (validate-risk risk)
+              (fn [valid-risk]
+                (merge {:fee-bps      0.0
+                        :slippage-bps 0.0
+                        :position-pct 1.0
+                        :fx-hedged?   false
+                        :fill-timing  :next-open
+                        :fast-win     10
+                        :slow-win     30
+                        :z-band       0.01}
+                       (assoc params
+                              :base-ccy    ccy
+                              :fill-timing timing
+                              :risk        valid-risk)))))))
 
 ;; ---------- Streaming Combinator & Pure Indicator Step Functions ----------
 
@@ -126,30 +359,58 @@
      (assoc bar :vwap vwap)]))
 
 (defn running-vwap-xf
-  "Transducer attaching session-resetting :vwap. Defaults `session-key-fn` to
-   UTC calendar day (`m/epoch-sec->iso-date`), which fits EU/UK (08:00-16:35 UTC)
-   and US (13:30-20:00 UTC) regular sessions; inject a custom `session-key-fn`
-   for Asian or 24h futures sessions crossing 00:00 UTC."
+  "Transducer attaching session-resetting :vwap."
   ([] (running-vwap-xf m/epoch-sec->iso-date))
   ([session-key-fn]
    (map-accum-xf {:session nil :cum-pv 0.0 :cum-v 0.0}
                  (partial vwap-step (or session-key-fn m/epoch-sec->iso-date)))))
 
+(defn atr-step
+  "Pure Wilder ATR step: strictly causal True Range with running-mean warm-up
+   for bars 1..window transitioning seamlessly to Wilder smoothing for n > window.
+   Attaches BOTH :prev-atr (bar t-1, nil on bar 0) and :atr (bar t) so Phase 1
+   entry sizing enforces Law 1 (no look-ahead) by dataflow."
+  [window out-key {:keys [prev-c n sum-tr atr]} {:keys [h l c] :as bar}]
+  (let [w    (max 1 (long window))
+        hd   (double h)
+        ld   (double l)
+        cd   (double c)
+        tr   (if (some? prev-c)
+               (let [pc (double prev-c)]
+                 (max (- hd ld)
+                      (max (cpp/fabs (- hd pc))
+                           (cpp/fabs (- ld pc)))))
+               (- hd ld))
+        n1   (inc (long n))
+        sum1 (+ (double sum-tr) tr)
+        atr1 (if (<= n1 w)
+               (/ sum1 (double n1))
+               (/ (+ (* (double atr) (double (dec w))) tr) (double w)))]
+    [{:prev-c cd :n n1 :sum-tr sum1 :atr atr1}
+     (assoc bar :prev-atr atr out-key atr1)]))
+
+(defn running-atr-xf
+  "Transducer attaching Wilder ATR under `out-key` via `map-accum-xf`."
+  [window out-key]
+  (map-accum-xf {:prev-c nil :n 0 :sum-tr 0.0 :atr nil}
+                (partial atr-step window out-key)))
+
 (defn indicator-xf
-  [{:keys [fast-win slow-win session-key-fn] :or {fast-win 10 slow-win 30}}]
-  (comp (running-sma-xf fast-win :sma-fast)
-        (running-sma-xf slow-win :sma-slow)
-        (running-ema-xf fast-win :ema-fast)
-        (running-ema-xf slow-win :ema-slow)
-        (running-vwap-xf (or session-key-fn m/epoch-sec->iso-date))))
+  [{:keys [fast-win slow-win session-key-fn risk] :or {fast-win 10 slow-win 30}}]
+  (let [atr-w (long (or (:atr-win risk) 14))]
+    (comp (running-sma-xf fast-win :sma-fast)
+          (running-sma-xf slow-win :sma-slow)
+          (running-ema-xf fast-win :ema-fast)
+          (running-ema-xf slow-win :ema-slow)
+          (running-vwap-xf (or session-key-fn m/epoch-sec->iso-date))
+          (running-atr-xf atr-w :atr))))
 
 ;; ---------- Advisory-Only Data Anomaly Scanner (O2 Split-Cliff Detector) ----------
 
 (defn detect-data-anomalies
   "Pure pre-backtest heuristic scan over consecutive candles: emits advisory
    :suspected-unadjusted-split warnings whenever |o[t]/c[t-1] - 1| >= 0.40
-   (ratio <= 0.60 or ratio >= 1.67). Heuristic only (cannot distinguish a split
-   from a sharp gap/crash without corporate-action metadata); never mutates prices."
+   (ratio <= 0.60 or ratio >= 1.67). Heuristic only; never mutates prices."
   [candles]
   (if (< (count candles) 2)
     []
@@ -249,7 +510,7 @@
        (and (pos? shares)  sell (eval-expr sell bar)) :sell
        :else :hold))})
 
-;; ---------- Execution Fold with Fill-Timing Callback Dispatch ----------
+;; ---------- Data-Directed Risk Strategy Tables (Pre-Compiled Before Fold) ----------
 
 (defn- apply-bps [price bps side]
   (let [frac (/ (double bps) 10000.0)]
@@ -257,89 +518,571 @@
       (* (double price) (+ 1.0 frac))
       (* (double price) (- 1.0 frac)))))
 
-(defn- execute-order
-  [sig exec-price {:keys [fee-bps slippage-bps position-pct fx-hedged?]}
-   spot-fx {:keys [cash shares entry-cost entry-fx]} t-sec]
-  (let [exec-fx (if (and fx-hedged? entry-fx) entry-fx spot-fx)]
+(def ^:private distance-builders
+  "Data-directed builders: spec -> (fn [entry-px prev-atr] -> price-distance or nil)."
+  {:none         (fn [_] (fn [_ _] nil))
+   :pct          (fn [[_ p]]
+                   (let [pd (double p)]
+                     (fn [entry-px _] (* (double entry-px) pd))))
+   :atr          (fn [[_ k]]
+                   (let [kd (double k)]
+                     (fn [_ prev-atr] (when (and prev-atr (pos? (double prev-atr)))
+                                        (* kd (double prev-atr))))))
+   :trailing-atr (fn [[_ k]]
+                   (let [kd (double k)]
+                     (fn [_ prev-atr] (when (and prev-atr (pos? (double prev-atr)))
+                                        (* kd (double prev-atr))))))})
+
+(defn- build-distance-fn [spec]
+  ((get distance-builders (first spec)) spec))
+
+(def ^:private sizing-builders
+  "Data-directed sizing builders: sizing-spec -> (fn [cash equity fill-px r-unit spot-fx fee-mult] -> [qty spent notional-pct])."
+  {:fixed-pct
+   (fn [[_ p]]
+     (let [pd (double p)]
+       (fn [cash equity fill-px _r-unit spot-fx fee-mult]
+         (let [budget (* (double cash) pd)
+               denom  (* (double fill-px) (double spot-fx) (double fee-mult))
+               qty    (if (pos? denom) (/ budget denom) 0.0)
+               spent  (* qty denom)
+               npct   (if (pos? (double equity)) (* 100.0 (/ spent (double equity))) 0.0)]
+           [qty spent npct]))))
+
+   :risk-r
+   (fn [[_ risk-frac opts]]
+     (let [rf  (double risk-frac)
+           cap (double (or (:max-notional-pct opts) 1.0))]
+       (fn [cash equity fill-px r-unit spot-fx fee-mult]
+         (if-not (and r-unit (pos? (double r-unit)))
+           [0.0 0.0 0.0]
+           (let [eq           (double equity)
+                 risk-budget  (* eq rf)
+                 denom        (* (double fill-px) (double spot-fx) (double fee-mult))
+                 risk-per-sh  (* (double r-unit) (double spot-fx))
+                 raw-qty      (if (pos? risk-per-sh) (/ risk-budget risk-per-sh) 0.0)
+                 max-budget   (min (double cash) (* eq cap))
+                 max-qty      (if (pos? denom) (/ max-budget denom) 0.0)
+                 qty          (max 0.0 (min raw-qty max-qty))
+                 spent        (* qty denom)
+                 npct         (if (pos? eq) (* 100.0 (/ spent eq)) 0.0)]
+             [qty spent npct])))))})
+
+(def ^:private eod-flat-builders
+  "Data-directed EOD flat-out predicates: eod-spec -> (fn [bar] -> bool)."
+  {:none           (fn [_] (fn [_] false))
+   :utc-min        (fn [[_ m]]
+                     (let [thr (long m)]
+                       (fn [{:keys [t-sec]}]
+                         (>= (m/utc-minute-of-day t-sec) thr))))
+   :exchange-close (fn [[_ mic]]
+                     (fn [{:keys [t-sec]}]
+                       (when-let [thr (m/exchange-close-utc-min mic t-sec)]
+                         (>= (m/utc-minute-of-day t-sec) (long thr)))))})
+
+(defn- eval-intraday-hl
+  "Phase 2 intraday exit check (open-first gap clamping, conservative stop-first tie-break).
+   Returns nil | [:fill exit-px reason ambiguous?] | [:queue reason]."
+  [stop-px target-px {:keys [o h l]}]
+  (let [od (double o) hd (double h) ld (double l)]
     (cond
-      (and (= sig :buy) (zero? shares))
-      (let [budget   (* cash (double position-pct))
-            fill-px  (apply-bps exec-price slippage-bps :buy)
-            fee-mult (+ 1.0 (/ (double fee-bps) 10000.0))
-            denom    (* fill-px spot-fx fee-mult)
-            qty      (if (pos? denom) (/ budget denom) 0.0)
-            spent    (* qty denom)]
-        [(- cash spent) qty spent spot-fx
-         {:t-sec t-sec :side :buy :qty qty :price fill-px :fx spot-fx :pnl nil}])
+      (and stop-px (<= od (double stop-px)))
+      [:fill od :gap-stop false]
 
-      (and (= sig :sell) (pos? shares))
-      (let [fill-px  (apply-bps exec-price slippage-bps :sell)
-            fee-mult (- 1.0 (/ (double fee-bps) 10000.0))
-            proceeds (* shares fill-px exec-fx fee-mult)
-            pnl      (- proceeds (or entry-cost 0.0))]
-        [(+ cash proceeds) 0.0 nil nil
-         {:t-sec t-sec :side :sell :qty shares :price fill-px :fx exec-fx :pnl pnl}])
+      (and target-px (>= od (double target-px)))
+      [:fill od :target-gap false]
 
-      :else
-      [cash shares entry-cost entry-fx nil])))
+      (and stop-px target-px (<= ld (double stop-px)) (>= hd (double target-px)))
+      [:fill (double stop-px) :stop true]
 
-(defn- fill-next-open
-  "Default O2 policy: executes bar (t-1)'s :pending-signal at bar t's :o,
-   then evaluates signal-fn on bar t to schedule :pending-signal for bar (t+1)."
-  [signal-fn params spot-fx {:keys [pending-signal] :as st} {:keys [t-sec o] :as bar}]
-  (let [[cash1 shares1 cost1 fx1 trade]
-        (execute-order pending-signal o params spot-fx st t-sec)
-        st-after (assoc st :cash cash1 :shares shares1 :entry-cost cost1 :entry-fx fx1)
-        sig      (signal-fn params bar st-after)
-        next-sig (when (or (= sig :buy) (= sig :sell)) sig)]
-    [cash1 shares1 cost1 fx1 trade next-sig sig]))
+      (and stop-px (<= ld (double stop-px)))
+      [:fill (double stop-px) :stop false]
 
-(defn- fill-same-close
-  "Legacy opt-in policy: evaluates signal-fn on bar t and fills immediately at bar t's :c."
-  [signal-fn params spot-fx st {:keys [t-sec c] :as bar}]
+      (and target-px (>= hd (double target-px)))
+      [:fill (double target-px) :target false]
+
+      :else nil)))
+
+(defn- eval-eod-close
+  "Phase 2 EOD-close exit check (E6 5-0 consensus): honors :fill-timing.
+   Under :next-open queues :eod-stop-open / :eod-target-open for open[t+1];
+   under legacy :same-close fills immediately at close[t]."
+  [fill-timing stop-px target-px {:keys [c]}]
+  (let [cd (double c)]
+    (cond
+      (and stop-px (<= cd (double stop-px)))
+      (if (= :next-open fill-timing)
+        [:queue :eod-stop-open]
+        [:fill cd :eod-stop-close false])
+
+      (and target-px (>= cd (double target-px)))
+      (if (= :next-open fill-timing)
+        [:queue :eod-target-open]
+        [:fill cd :eod-target-close false])
+
+      :else nil)))
+
+(defn compile-risk-plan
+  "Compiles static validated `:risk` + `:fill-timing` once before `transduce` into
+   fast, data-directed closures (no per-bar tag re-dispatch)."
+  [{:keys [fill-timing risk]}]
+  (let [{:keys [eval-mode stop target sizing exit]} risk
+        stop-active?  (not= :none (first stop))
+        stop-dist-fn  (build-distance-fn stop)
+        phantom-spec  (when (= :risk-r (first sizing))
+                        (get (nth sizing 2 nil) :phantom))
+        r-dist-fn     (cond
+                        stop-active?  stop-dist-fn
+                        phantom-spec  (build-distance-fn phantom-spec)
+                        :else         (fn [_ _] nil))
+        target-mult   (when (= :r-mult (first target)) (double (second target)))
+        size-fn       ((get sizing-builders (first sizing)) sizing)
+        exit-check-fn (if (= :eod-close eval-mode)
+                        (partial eval-eod-close fill-timing)
+                        eval-intraday-hl)
+        ratchet-fn    (if (= :trailing-atr (first stop))
+                        (let [kd (double (second stop))]
+                          (fn [cur-stop {:keys [c atr]}]
+                            (if (and cur-stop atr (pos? (double atr)))
+                              (max (double cur-stop) (- (double c) (* kd (double atr))))
+                              cur-stop)))
+                        (fn [cur-stop _] cur-stop))
+        eod-flat?-fn  ((get eod-flat-builders (first (:eod-flat exit))) (:eod-flat exit))
+        max-notl      (if (= :risk-r (first sizing))
+                        (double (or (get (nth sizing 2 nil) :max-notional-pct) 1.0))
+                        (double (second sizing)))
+        risk-r-mode?  (= :risk-r (first sizing))]
+    {:stop-active?     stop-active?
+     :r-dist-fn        r-dist-fn
+     :target-mult      target-mult
+     :size-fn          size-fn
+     :exit-check-fn    exit-check-fn
+     :ratchet-fn       ratchet-fn
+     :eod-flat?-fn     eod-flat?-fn
+     :max-hold-bars    (:max-hold-bars exit)
+     :eod-flat-active? (not= :none (first (:eod-flat exit)))
+     :max-notional-pct max-notl
+     :risk-r-mode?     risk-r-mode?
+     :dof              (risk-dof risk)}))
+
+;; ---------- Single-Pass 4-Phase Execution Fold (Dataflow Causality) ----------
+
+(defn- open-position
+  "Phase 1 / same-close entry execution. Receives ONLY `prev-atr` (bar t-1's ATR)
+   so look-ahead on bar t's high/low/close is impossible by construction."
+  [st exec-price t-sec spot-fx prev-atr
+   {:keys [fee-bps slippage-bps]}
+   {:keys [stop-active? r-dist-fn target-mult size-fn]}]
+  (let [fill-px  (apply-bps exec-price slippage-bps :buy)
+        fee-mult (+ 1.0 (/ (double fee-bps) 10000.0))
+        r-unit   (r-dist-fn fill-px prev-atr)
+        equity   (double (:cash st))
+        [qty spent npct] (size-fn (:cash st) equity fill-px r-unit spot-fx fee-mult)]
+    (if (<= (double qty) 0.0)
+      st
+      (let [stop-px   (when (and stop-active? r-unit (pos? (double r-unit)))
+                        (- fill-px (double r-unit)))
+            target-px (when (and target-mult r-unit (pos? (double r-unit)))
+                        (+ fill-px (* (double target-mult) (double r-unit))))
+            init-r    (when (and r-unit (pos? (double r-unit)))
+                        (* (double qty) (double r-unit) (double spot-fx)))
+            buy-tr    {:t-sec        t-sec
+                       :sig-t-sec    (or (:pending-sig-t st) t-sec)
+                       :side         :buy
+                       :qty          qty
+                       :price        fill-px
+                       :fx           spot-fx
+                       :pnl          nil
+                       :notional-pct npct
+                       :initial-r    init-r}]
+        (-> st
+            (assoc :cash                (- (double (:cash st)) spent)
+                   :shares              qty
+                   :entry-cost          spent
+                   :entry-fx            spot-fx
+                   :entry-price         fill-px
+                   :entry-t-sec         t-sec
+                   :sig-t-sec           (or (:pending-sig-t st) t-sec)
+                   :stop-px             stop-px
+                   :target-px           target-px
+                   :r-unit              r-unit
+                   :initial-risk-amt    init-r
+                   :notional-pct        npct
+                   :bars-held           0
+                   :pending-signal      nil
+                   :pending-exit-reason nil
+                   :pending-sig-t       nil)
+            (update :trades conj buy-tr))))))
+
+(defn- close-position
+  "Executes a long exit at `exec-price` with `reason`, recording R-multiples,
+   gap-slippage attribution, streak counters, and O(1) `:risk-audit` updates."
+  [st exec-price t-sec spot-fx reason ambiguous?
+   {:keys [fee-bps slippage-bps fx-hedged?]}]
+  (let [shares    (double (:shares st))
+        exec-fx   (double (if (and fx-hedged? (:entry-fx st)) (:entry-fx st) spot-fx))
+        fill-px   (apply-bps exec-price slippage-bps :sell)
+        fee-mult  (- 1.0 (/ (double fee-bps) 10000.0))
+        proceeds  (* shares fill-px exec-fx fee-mult)
+        pnl       (- proceeds (double (or (:entry-cost st) 0.0)))
+        init-r    (:initial-risk-amt st)
+        r-unit    (:r-unit st)
+        real-r    (when (and init-r (pos? (double init-r)))
+                    (/ pnl (double init-r)))
+        stop-px   (:stop-px st)
+        gap-slip  (when (and (contains? #{:gap-stop :eod-stop-open} reason)
+                             stop-px r-unit (pos? (double r-unit)))
+                    (/ (- (double exec-price) (double stop-px)) (double r-unit)))
+        extra-gap (when (and (= :gap-stop reason) stop-px (< (double exec-price) (double stop-px)))
+                    (* (- (double exec-price) (double stop-px)) shares exec-fx))
+        audit0    (:risk-audit st)
+        audit1    (cond-> audit0
+                    (= :gap-stop reason)
+                    (-> (update :gap-through-stops inc)
+                        (update :extra-gap-loss + (double (or extra-gap 0.0))))
+                    ambiguous?
+                    (update :ambiguous-hl-bars inc)
+                    (and real-r (or (nil? (:worst-r audit0)) (< real-r (double (:worst-r audit0)))))
+                    (assoc :worst-r real-r))
+        sell-tr   {:t-sec        t-sec
+                   :sig-t-sec    (:sig-t-sec st)
+                   :entry-t-sec  (:entry-t-sec st)
+                   :entry-price  (:entry-price st)
+                   :side         :sell
+                   :qty          shares
+                   :price        fill-px
+                   :fx           exec-fx
+                   :pnl          pnl
+                   :exit-reason  reason
+                   :initial-r    init-r
+                   :realized-r   real-r
+                   :gap-slip-r   gap-slip
+                   :notional-pct (:notional-pct st)}]
+    (-> st
+        (assoc :cash                (+ (double (:cash st)) proceeds)
+               :shares              0.0
+               :entry-cost          nil
+               :entry-fx            nil
+               :entry-price         nil
+               :entry-t-sec         nil
+               :sig-t-sec           nil
+               :stop-px             nil
+               :target-px           nil
+               :r-unit              nil
+               :initial-risk-amt    nil
+               :notional-pct        nil
+               :bars-held           0
+               :pending-signal      nil
+               :pending-exit-reason nil
+               :pending-sig-t       nil
+               :risk-audit          audit1)
+        (update :trades conj sell-tr))))
+
+(defn- phase-1-open-fill
+  "Phase 1: Execute pending exit or :buy at open[t] using (:prev-atr bar) (Law 1 & Law 5)."
+  [st {:keys [t-sec o prev-atr]} spot-fx params plan]
+  (if-not (= :next-open (:fill-timing params))
+    st
+    (case (:pending-signal st)
+      :sell (if (pos? (double (:shares st)))
+              (close-position st o t-sec spot-fx
+                              (or (:pending-exit-reason st) :signal)
+                              false params)
+              (assoc st :pending-signal nil :pending-exit-reason nil))
+      :buy  (if (zero? (double (:shares st)))
+              (open-position st o t-sec spot-fx prev-atr params plan)
+              (assoc st :pending-signal nil :pending-sig-t nil))
+      st)))
+
+(defn- phase-2-risk-exit
+  "Phase 2: Check active stop/target, then ratchet trailing-ATR strictly AFTER."
+  [st {:keys [t-sec] :as bar} spot-fx params {:keys [exit-check-fn ratchet-fn]}]
+  (if (and (pos? (double (:shares st)))
+           (or (:stop-px st) (:target-px st)))
+    (let [hit (exit-check-fn (:stop-px st) (:target-px st) bar)]
+      (cond
+        (and hit (= :fill (first hit)))
+        (let [[_ px reason amb?] hit]
+          (close-position st px t-sec spot-fx reason amb? params))
+
+        (and hit (= :queue (first hit)))
+        (assoc st
+               :pending-signal      :sell
+               :pending-exit-reason (second hit))
+
+        :else
+        (assoc st :stop-px (ratchet-fn (:stop-px st) bar))))
+    st))
+
+(defn- phase-3-timed-exit
+  "Phase 3: DST-safe EOD flat-out at close[t] or :max-hold-bars timed exit."
+  [st {:keys [t-sec c] :as bar} spot-fx params {:keys [eod-flat?-fn max-hold-bars]}]
+  (if (and (pos? (double (:shares st)))
+           (nil? (:pending-signal st)))
+    (let [held1 (inc (long (:bars-held st)))]
+      (cond
+        (eod-flat?-fn bar)
+        (close-position st c t-sec spot-fx :eod-flat false params)
+
+        (and max-hold-bars (>= held1 (long max-hold-bars)))
+        (if (= :next-open (:fill-timing params))
+          (assoc st
+                 :bars-held           held1
+                 :pending-signal      :sell
+                 :pending-exit-reason :time-exit)
+          (close-position st c t-sec spot-fx :time-exit false params))
+
+        :else
+        (assoc st :bars-held held1)))
+    st))
+
+(defn- phase-4-signal
+  "Phase 4: Evaluate strategy signal-fn on post-exit state."
+  [st {:keys [t-sec c atr prev-atr] :as bar} spot-fx signal-fn params plan]
   (let [sig (signal-fn params bar st)
-        [cash1 shares1 cost1 fx1 trade]
-        (execute-order sig c params spot-fx st t-sec)]
-    [cash1 shares1 cost1 fx1 trade nil sig]))
+        st' (cond
+              (some? (:pending-signal st))
+              st
 
-(def fill-policies
-  {:next-open  fill-next-open
-   :same-close fill-same-close})
+              (= :next-open (:fill-timing params))
+              (case sig
+                :buy  (assoc st :pending-signal :buy  :pending-sig-t t-sec)
+                :sell (assoc st :pending-signal :sell :pending-exit-reason :signal)
+                st)
+
+              :else ;; Legacy :same-close opt-in
+              (case sig
+                :buy  (if (zero? (double (:shares st)))
+                        (open-position (assoc st :pending-sig-t t-sec)
+                                       c t-sec spot-fx (or atr prev-atr) params plan)
+                        st)
+                :sell (if (pos? (double (:shares st)))
+                        (close-position st c t-sec spot-fx :signal false params)
+                        st)
+                st))]
+    (update st' :signals conj {:t-sec t-sec :signal sig})))
+
+(defn- record-equity-point
+  "Records mark-to-market equity, drawdown duration, and time underwater."
+  [st {:keys [t-sec c]} spot-fx {:keys [fx-hedged?]}]
+  (let [mtm-eq  (+ (double (:cash st))
+                   (* (double (:shares st)) (double c)
+                      (double (if fx-hedged? (or (:entry-fx st) spot-fx) spot-fx))))
+        peak0   (double (:peak-eq st))
+        peak1   (max peak0 mtm-eq)
+        dd      (if (pos? peak1) (/ (- peak1 mtm-eq) peak1) 0.0)
+        uw?     (and (pos? peak1) (< mtm-eq (- peak1 1e-9)))
+        dd-bars (if uw? (inc (long (:dd-bars st))) 0)
+        dd-t0   (if uw? (or (:dd-start-t st) t-sec) nil)
+        dd-days (if (and uw? dd-t0) (/ (- (double t-sec) (double dd-t0)) 86400.0) 0.0)
+        prev-eq (:prev-eq st)
+        bar-ret (when (and prev-eq (pos? (double prev-eq)))
+                  (/ (- mtm-eq (double prev-eq)) (double prev-eq)))]
+    (cond-> (assoc st
+                   :peak-eq         peak1
+                   :prev-eq         mtm-eq
+                   :max-dd          (max (double (:max-dd st)) dd)
+                   :dd-bars         dd-bars
+                   :max-dd-bars     (max (long (:max-dd-bars st)) dd-bars)
+                   :dd-start-t      dd-t0
+                   :max-dd-days     (max (double (:max-dd-days st)) dd-days)
+                   :underwater-bars (if uw?
+                                      (inc (long (:underwater-bars st)))
+                                      (long (:underwater-bars st))))
+      true    (update :equity-curve conj {:t-sec t-sec :v mtm-eq})
+      true    (update :drawdown-curve conj {:t-sec t-sec :v (* -100.0 dd)})
+      bar-ret (update :returns conj bar-ret))))
 
 (defn- step-bar
-  [signal-fn fill-policy-fn {:keys [base-ccy fx-hedged?] :as params} fx-rate-fn]
-  (fn [{:keys [peak-eq prev-eq] :as st}
-       {:keys [t-sec c currency] :as bar}]
-    (let [spot-fx (if (= currency base-ccy) 1.0 (double (fx-rate-fn t-sec currency base-ccy)))
-          [cash1 shares1 cost1 fx1 trade next-sig sig]
-          (fill-policy-fn signal-fn params spot-fx st bar)
-          mtm-eq  (+ cash1 (* shares1 (double c) (if fx-hedged? (or fx1 spot-fx) spot-fx)))
-          peak1   (max peak-eq mtm-eq)
-          dd      (if (pos? peak1) (/ (- peak1 mtm-eq) peak1) 0.0)
-          bar-ret (when (and prev-eq (pos? prev-eq))
-                    (/ (- mtm-eq prev-eq) prev-eq))]
-      (cond-> (assoc st
-                     :cash           cash1
-                     :shares         shares1
-                     :entry-cost     cost1
-                     :entry-fx       fx1
-                     :pending-signal next-sig
-                     :peak-eq        peak1
-                     :prev-eq        mtm-eq
-                     :max-dd         (max (:max-dd st) dd))
-        true    (update :equity-curve conj {:t-sec t-sec :v mtm-eq})
-        true    (update :drawdown-curve conj {:t-sec t-sec :v (* -100.0 dd)})
-        true    (update :signals conj {:t-sec t-sec :signal sig})
-        bar-ret (update :returns conj bar-ret)
-        trade   (update :trades conj trade)))))
+  "Single-pass 4-phase causal bar step composed from pure phase functions."
+  [signal-fn {:keys [base-ccy] :as params} plan fx-rate-fn]
+  (fn [st {:keys [t-sec currency] :as bar}]
+    (let [spot-fx (if (= currency base-ccy) 1.0 (double (fx-rate-fn t-sec currency base-ccy)))]
+      (-> st
+          (phase-1-open-fill bar spot-fx params plan)
+          (phase-2-risk-exit bar spot-fx params plan)
+          (phase-3-timed-exit bar spot-fx params plan)
+          (phase-4-signal bar spot-fx signal-fn params plan)
+          (record-equity-point bar spot-fx params)))))
+
+;; ---------- Associative Trade-Stats Monoid (Product + Map-Merge + Streak) ----------
+
+(defn- combine-streak [a b]
+  {:all-losses?       (and (:all-losses? a) (:all-losses? b))
+   :prefix-losses     (if (:all-losses? a)
+                        (+ (long (:prefix-losses a)) (long (:prefix-losses b)))
+                        (long (:prefix-losses a)))
+   :suffix-losses     (if (:all-losses? b)
+                        (+ (long (:suffix-losses a)) (long (:suffix-losses b)))
+                        (long (:suffix-losses b)))
+   :max-consec-losses (max (long (:max-consec-losses a))
+                           (long (:max-consec-losses b))
+                           (+ (long (:suffix-losses a)) (long (:prefix-losses b))))})
+
+(defn- combine-min [a b]
+  (cond (nil? a) b
+        (nil? b) a
+        :else    (min (double a) (double b))))
+
+(defn- combine-attr-bucket [a b]
+  {:trades     (+ (long (:trades a)) (long (:trades b)))
+   :r-count    (+ (long (:r-count a)) (long (:r-count b)))
+   :total-r    (+ (double (:total-r a)) (double (:total-r b)))
+   :gap-drag-r (+ (double (:gap-drag-r a)) (double (:gap-drag-r b)))})
+
+(def trade-stats-monoid
+  "Strictly associative product + map-merge + prefix/suffix streak monoid over closed trades.
+   Satisfies combine(a, combine(b, c)) == combine(combine(a, b), c) and
+   combine(x, empty) == x == combine(empty, x), guaranteeing Law 4 and Law 6."
+  {:empty
+   {:trades       0
+    :wins         0
+    :losses       0
+    :r-count      0
+    :total-r      0.0
+    :sum-r-sq     0.0
+    :gross-win    0.0
+    :gross-loss   0.0
+    :win-r-count  0
+    :win-r-sum    0.0
+    :loss-r-count 0
+    :loss-r-sum   0.0
+    :notional-sum 0.0
+    :worst-r      nil
+    :streak       {:all-losses?       true
+                   :prefix-losses     0
+                   :suffix-losses     0
+                   :max-consec-losses 0}
+    :by-reason    {}}
+
+   :combine
+   (fn [a b]
+     {:trades       (+ (long (:trades a)) (long (:trades b)))
+      :wins         (+ (long (:wins a)) (long (:wins b)))
+      :losses       (+ (long (:losses a)) (long (:losses b)))
+      :r-count      (+ (long (:r-count a)) (long (:r-count b)))
+      :total-r      (+ (double (:total-r a)) (double (:total-r b)))
+      :sum-r-sq     (+ (double (:sum-r-sq a)) (double (:sum-r-sq b)))
+      :gross-win    (+ (double (:gross-win a)) (double (:gross-win b)))
+      :gross-loss   (+ (double (:gross-loss a)) (double (:gross-loss b)))
+      :win-r-count  (+ (long (:win-r-count a)) (long (:win-r-count b)))
+      :win-r-sum    (+ (double (:win-r-sum a)) (double (:win-r-sum b)))
+      :loss-r-count (+ (long (:loss-r-count a)) (long (:loss-r-count b)))
+      :loss-r-sum   (+ (double (:loss-r-sum a)) (double (:loss-r-sum b)))
+      :notional-sum (+ (double (:notional-sum a)) (double (:notional-sum b)))
+      :worst-r      (combine-min (:worst-r a) (:worst-r b))
+      :streak       (combine-streak (:streak a) (:streak b))
+      :by-reason    (merge-with combine-attr-bucket
+                                (:by-reason a)
+                                (:by-reason b))})})
+
+(defn trade->stats
+  "Maps one closed trade into a singleton `trade-stats-monoid` value."
+  [{:keys [pnl realized-r r-mult exit-reason reason gap-slip-r notional-pct]}]
+  (let [p      (double (or pnl 0.0))
+        win?   (pos? p)
+        loss?  (neg? p)
+        r-raw  (if (some? realized-r) realized-r r-mult)
+        has-r? (and (some? r-raw) (m/finite-num? r-raw))
+        rv     (if has-r? (double r-raw) 0.0)
+        drag   (if (and (some? gap-slip-r) (m/finite-num? gap-slip-r))
+                 (double gap-slip-r)
+                 0.0)
+        rk     (or exit-reason reason :signal)]
+    {:trades       1
+     :wins         (if win? 1 0)
+     :losses       (if loss? 1 0)
+     :r-count      (if has-r? 1 0)
+     :total-r      rv
+     :sum-r-sq     (* rv rv)
+     :gross-win    (if win? p 0.0)
+     :gross-loss   (if loss? (cpp/fabs p) 0.0)
+     :win-r-count  (if (and has-r? (pos? rv)) 1 0)
+     :win-r-sum    (if (and has-r? (pos? rv)) rv 0.0)
+     :loss-r-count (if (and has-r? (neg? rv)) 1 0)
+     :loss-r-sum   (if (and has-r? (neg? rv)) (cpp/fabs rv) 0.0)
+     :notional-sum (double (or notional-pct 0.0))
+     :worst-r      (when has-r? rv)
+     :streak       {:all-losses?       loss?
+                    :prefix-losses     (if loss? 1 0)
+                    :suffix-losses     (if loss? 1 0)
+                    :max-consec-losses (if loss? 1 0)}
+     :by-reason    {rk {:trades     1
+                        :r-count    (if has-r? 1 0)
+                        :total-r    rv
+                        :gap-drag-r drag}}}))
+
+(defn fold-map
+  "Generic monoid homomorphism fold over `coll`."
+  [{:keys [empty combine]} f coll]
+  (reduce (fn [acc x] (combine acc (f x))) empty coll))
+
+(defn- safe-div [num den]
+  (when (and (some? num) (some? den) (pos? (double den)))
+    (/ (double num) (double den))))
+
+(defn finalize-trade-metrics
+  "Derives nil-safe trade KPIs and `:exit-attribution` from a single `fold-map`
+   over `closed-trades` using `trade-stats-monoid` (Laws 4 & 6)."
+  [closed-trades]
+  (let [{:keys [trades wins losses r-count total-r sum-r-sq gross-win gross-loss
+                win-r-count win-r-sum loss-r-count loss-r-sum notional-sum
+                worst-r streak by-reason]}
+        (fold-map trade-stats-monoid trade->stats closed-trades)
+
+        n-closed   (long trades)
+        rc         (long r-count)
+        win-rate   (when (pos? n-closed) (* 100.0 (/ (double wins) (double n-closed))))
+        pf         (when (pos? n-closed) (safe-div gross-win gross-loss))
+        avg-wl     (when (and (pos? (long wins)) (pos? (long losses)))
+                     (safe-div (/ (double gross-win) (double wins))
+                               (/ (double gross-loss) (double losses))))
+        tot-r-out  (when (pos? rc) (double total-r))
+        avg-r      (when (pos? rc) (/ (double total-r) (double rc)))
+        sqn        (when (and (>= rc 2) avg-r)
+                     (let [var-r (max 0.0 (/ (- (double sum-r-sq)
+                                                (* (double rc) (* avg-r avg-r)))
+                                             (double (dec rc))))]
+                       (when (pos? var-r)
+                         (* (cpp/sqrt (double rc)) (/ avg-r (cpp/sqrt var-r))))))
+        ;; Coupled -10pt Win% stress expectancy (Tomas Nesnidal, E10)
+        exp-m10    (when (pos? rc)
+                     (let [w0     (/ (double win-r-count) (double rc))
+                           w-str  (max 0.0 (- w0 0.10))
+                           avg-rw (or (safe-div win-r-sum win-r-count) 0.0)
+                           avg-rl (or (safe-div loss-r-sum loss-r-count) 1.0)]
+                       (- (* w-str avg-rw) (* (- 1.0 w-str) avg-rl))))
+        attribution
+        (if (zero? n-closed)
+          []
+          (->> by-reason
+               (map (fn [[reason {:keys [trades r-count total-r gap-drag-r]}]]
+                      {:reason     reason
+                       :trades     trades
+                       :pct-all    (* 100.0 (/ (double trades) (double n-closed)))
+                       :avg-r      (when (pos? (long r-count)) (/ (double total-r) (double r-count)))
+                       :total-r    (when (pos? (long r-count)) (double total-r))
+                       :gap-drag-r (double gap-drag-r)}))
+               (sort-by (fn [{:keys [trades reason]}] [(- (long trades)) (name reason)]))
+               vec))]
+    {:kpis
+     {:closed-trade-count          n-closed
+      :win-rate-pct                win-rate
+      :profit-factor               (when (and pf (m/finite-num? pf)) pf)
+      :avg-win-loss-ratio          (when (and avg-wl (m/finite-num? avg-wl)) avg-wl)
+      :total-r                     tot-r-out
+      :avg-r                       avg-r
+      :sqn                         (when (and sqn (m/finite-num? sqn)) sqn)
+      :expectancy-r-minus-10pt-win (when (and exp-m10 (m/finite-num? exp-m10)) exp-m10)
+      :max-consec-losses           (long (:max-consec-losses streak))
+      :closed-avg-notional-pct     (when (pos? n-closed) (/ (double notional-sum) (double n-closed)))
+      :worst-r                     worst-r}
+     :exit-attribution attribution}))
 
 ;; ---------- Timeframe-Aware Annualization & nil-Safe KPIs ----------
 
 (defn infer-annualization-factor
-  "Infers Sharpe annualization factor A from candle timestamp cadence:
-   - Daily or coarser (median dt >= 43200s): 252.0
-   - Intraday multi-day: observed avg bars/trading-day * 252.0
-   - Intraday single-day: 252.0 * (28800.0 / median-dt)"
+  "Infers Sharpe annualization factor A from candle timestamp cadence."
   [candles]
   (let [n   (count candles)
         dts (when (> n 1)
@@ -359,9 +1102,12 @@
               (* 252.0 (/ (double n) (double n-days)))
               (* 252.0 (/ 28800.0 median-dt)))))))))
 
-(defn- compute-kpis [initial-cap candles {:keys [equity-curve max-dd returns trades]}]
-  (let [final-eq  (:v (last equity-curve))
+(defn- compute-kpis-and-attribution
+  [initial-cap candles {:keys [equity-curve max-dd returns trades
+                               max-dd-bars max-dd-days underwater-bars]}]
+  (let [final-eq  (double (:v (last equity-curve)))
         tot-ret   (/ (- final-eq initial-cap) initial-cap)
+        n-bars    (count equity-curve)
         n-ret     (count returns)
         mean-ret  (when (pos? n-ret) (/ (reduce + 0.0 returns) (double n-ret)))
         std-ret   (when (> n-ret 1)
@@ -373,64 +1119,187 @@
                       (cpp/sqrt (/ ss (double (dec n-ret))))))
         ann       (infer-annualization-factor candles)
         fill-cnt  (count trades)
-        open-cnt  (count (filter #(= :buy (:side %)) trades))
+        buys      (filter #(= :buy (:side %)) trades)
+        open-cnt  (count buys)
+        avg-notl  (when (pos? open-cnt)
+                    (/ (reduce + 0.0 (map #(double (or (:notional-pct %) 0.0)) buys))
+                       (double open-cnt)))
         closed    (filter #(some? (:pnl %)) trades)
-        n-closed  (count closed)
+        {:keys [kpis exit-attribution]} (finalize-trade-metrics closed)
         sharpe    (when (and std-ret (pos? std-ret) (pos? fill-cnt))
                     (* (cpp/sqrt ann) (/ mean-ret std-ret)))
-        wins      (count (filter #(pos? (:pnl %)) closed))
-        win-rate  (when (pos? n-closed) (* 100.0 (/ (double wins) (double n-closed))))
-        t0        (:t-sec (first equity-curve))
-        t1        (:t-sec (last equity-curve))
+        t0        (double (:t-sec (first equity-curve)))
+        t1        (double (:t-sec (last equity-curve)))
         years     (/ (- t1 t0) (* 365.25 86400.0))
         cagr      (when (and (> years 0.002) (pos? final-eq))
-                    (- (cpp/pow (/ final-eq initial-cap) (/ 1.0 years)) 1.0))]
-    {:total-return-pct     (* 100.0 tot-ret)
-     :cagr-pct             (when (and cagr (m/finite-num? cagr)) (* 100.0 cagr))
-     :sharpe               (when (and sharpe (m/finite-num? sharpe)) sharpe)
-     :annualization-factor ann
-     :max-drawdown-pct     (* 100.0 max-dd)
-     :win-rate-pct         win-rate
-     :trade-count          open-cnt
-     :closed-trade-count   n-closed
-     :fill-count           fill-cnt}))
+                    (- (cpp/pow (/ final-eq initial-cap) (/ 1.0 years)) 1.0))
+        cagr-pct  (when (and cagr (m/finite-num? cagr)) (* 100.0 cagr))
+        max-dd-p  (* 100.0 (double max-dd))
+        mar       (when (and cagr-pct (pos? max-dd-p)) (/ cagr-pct max-dd-p))
+        uw-pct    (if (pos? n-bars) (* 100.0 (/ (double underwater-bars) (double n-bars))) 0.0)]
+    [{:total-return-pct            (* 100.0 tot-ret)
+      :cagr-pct                    cagr-pct
+      :sharpe                      (when (and sharpe (m/finite-num? sharpe)) sharpe)
+      :annualization-factor        ann
+      :max-drawdown-pct            max-dd-p
+      :mar                         (when (and mar (m/finite-num? mar)) mar)
+      :profit-factor               (:profit-factor kpis)
+      :total-r                     (:total-r kpis)
+      :avg-r                       (:avg-r kpis)
+      :sqn                         (:sqn kpis)
+      :avg-win-loss-ratio          (:avg-win-loss-ratio kpis)
+      :expectancy-r-minus-10pt-win (:expectancy-r-minus-10pt-win kpis)
+      :win-rate-pct                (:win-rate-pct kpis)
+      :max-consec-losses           (:max-consec-losses kpis)
+      :max-dd-bars                 (long max-dd-bars)
+      :max-dd-days                 (double max-dd-days)
+      :pct-bars-underwater         uw-pct
+      :avg-notional-pct            avg-notl
+      :trade-count                 open-cnt
+      :closed-trade-count          (:closed-trade-count kpis)
+      :fill-count                  fill-cnt}
+     exit-attribution]))
+
+(defn- build-risk-audit-warnings [audit {:keys [risk-r-mode? eod-flat-active?]}]
+  (let [{:keys [gap-through-stops extra-gap-loss ambiguous-hl-bars worst-r gap-50-equity-hit-pct]} audit]
+    (cond-> []
+      (pos? (long gap-through-stops))
+      (conj (r/warn :gap-through-stops
+                    (format "RISK AUDIT: {} overnight gap-through-stop fill(s) (extra gap loss {:.2f}, worst trade {:.2f}R)."
+                            (long gap-through-stops) (double extra-gap-loss) (double (or worst-r 0.0)))
+                    {:gap-through-stops gap-through-stops
+                     :extra-gap-loss    extra-gap-loss
+                     :worst-r           worst-r}))
+
+      (pos? (long ambiguous-hl-bars))
+      (conj (r/warn :ambiguous-hl-bars
+                    (format "RISK AUDIT: {} bar(s) touched both stop and target intra-bar (conservative stop-first applied)."
+                            (long ambiguous-hl-bars))
+                    {:ambiguous-hl-bars ambiguous-hl-bars}))
+
+      (and risk-r-mode? (not eod-flat-active?) (> (double gap-50-equity-hit-pct) 10.0))
+      (conj (r/warn :overnight-gap-concentration
+                    (format "RISK AUDIT: max notional cap implies a single -50% overnight gap would lose {:.1f}% equity (>10% threshold)."
+                            (double gap-50-equity-hit-pct))
+                    {:gap-50-equity-hit-pct gap-50-equity-hit-pct})))))
+
+;; ---------- Executable Algebraic Law Checkers (ADR Section 2.6) ----------
+
+(defn check-o6-laws
+  "Pure executable predicate checking O6 algebraic invariants on a backtest result map.
+   Returns {:ok? bool :failures [...]}"
+  [{:keys [kpis trades exit-attribution]} {:keys [risk initial-capital]}]
+  (let [buys       (filter #(= :buy (:side %)) trades)
+        tc         (long (:trade-count kpis))
+        cc         (long (:closed-trade-count kpis))
+        fc         (long (:fill-count kpis))
+        attr-cnt   (reduce + 0 (map #(long (:trades %)) exit-attribution))
+        attr-r-sum (when (some #(some? (:total-r %)) exit-attribution)
+                     (reduce + 0.0 (map #(double (or (:total-r %) 0.0)) exit-attribution)))
+        tot-r      (:total-r kpis)
+        sizing     (:sizing risk)
+        cap-frac   (when (and (vector? sizing) (= :risk-r (first sizing)))
+                     (double (or (get (nth sizing 2 nil) :max-notional-pct) 1.0)))
+        fails
+        (cond-> []
+          ;; Law 4a: Position/fill conservation
+          (not (and (>= fc tc) (>= tc cc) (<= (- tc cc) 1)))
+          (conj :position-fill-conservation)
+
+          ;; Law 4b: Attribution trade-count conservation
+          (not= attr-cnt cc)
+          (conj :attribution-count-conservation)
+
+          ;; Law 4c: Attribution R-sum conservation
+          (and (some? tot-r) (some? attr-r-sum)
+               (> (cpp/fabs (- (double tot-r) (double attr-r-sum))) 1e-6))
+          (conj :attribution-r-conservation)
+
+          ;; Law 5: Notional cap invariant under :risk-r
+          (and cap-frac
+               (some #(> (double (or (:notional-pct %) 0.0)) (+ (* 100.0 cap-frac) 0.05)) buys))
+          (conj :notional-cap-exceeded)
+
+          ;; Law 6: Nil-safe zero-trade KPIs
+          (and (zero? cc)
+               (or (some? (:mar kpis))
+                   (some? (:profit-factor kpis))
+                   (some? (:avg-r kpis))
+                   (some? (:sqn kpis))
+                   (some? (:expectancy-r-minus-10pt-win kpis))
+                   (not= 0 (:max-consec-losses kpis))
+                   (seq exit-attribution)))
+          (conj :zero-trade-nil-safety))]
+    {:ok? (empty? fails) :failures fails}))
+
+;; ---------- Main Entry Point ----------
 
 (defn run-backtest
-  "Pure entry point: accepts validated :sparcero/candle-series, scans for
-   advisory split-cliff warnings, fuses indicator transducers + execution in
-   one pass via transduce, returns [:ok {:kpis ... :equity-curve ...
-   :drawdown-curve ... :trades ... :signals ... :warnings ...}]."
+  "Pure entry point: accepts validated :sparcero/candle-series, compiles static `:risk`
+   closures once, fuses indicator transducers (including Wilder ATR) + 4-phase execution
+   in one `transduce` pass, and returns [:ok {:kpis :exit-attribution :risk-audit
+   :risk :equity-curve :drawdown-curve :trades :signals :warnings}]."
   [params candle-series fx-rate-fn]
   (r/rbind (validate-params params candle-series)
            (fn [p]
              (if-let [sig-fn (get strategies (:strategy p))]
                (let [candles     (m/series-candles candle-series)
-                     warnings    (r/merge-warnings (m/series-warnings candle-series)
-                                                   (detect-data-anomalies candles))
-                     fill-policy (get fill-policies (:fill-timing p))
+                     plan        (compile-risk-plan p)
                      cap         (double (:initial-capital p))
-                     init        {:cash           cap
-                                  :shares         0.0
-                                  :entry-cost     nil
-                                  :entry-fx       nil
-                                  :pending-signal nil
-                                  :peak-eq        cap
-                                  :prev-eq        cap
-                                  :max-dd         0.0
-                                  :equity-curve   []
-                                  :drawdown-curve []
-                                  :returns        []
-                                  :signals        []
-                                  :trades         []}
-                     res         (transduce (indicator-xf p)
-                                            (completing (step-bar sig-fn fill-policy p fx-rate-fn))
+                     init-audit  {:gap-through-stops     0
+                                  :extra-gap-loss        0.0
+                                  :ambiguous-hl-bars     0
+                                  :worst-r               nil
+                                  :gap-50-equity-hit-pct (* 50.0 (double (:max-notional-pct plan)))
+                                  :dof                   (:dof plan)}
+                     init        {:cash                cap
+                                  :shares              0.0
+                                  :entry-cost          nil
+                                  :entry-fx            nil
+                                  :entry-price         nil
+                                  :entry-t-sec         nil
+                                  :sig-t-sec           nil
+                                  :stop-px             nil
+                                  :target-px           nil
+                                  :r-unit              nil
+                                  :initial-risk-amt    nil
+                                  :notional-pct        nil
+                                  :bars-held           0
+                                  :prev-atr            nil
+                                  :pending-signal      nil
+                                  :pending-exit-reason nil
+                                  :pending-sig-t       nil
+                                  :peak-eq             cap
+                                  :prev-eq             cap
+                                  :max-dd              0.0
+                                  :dd-bars             0
+                                  :max-dd-bars         0
+                                  :dd-start-t          nil
+                                  :max-dd-days         0.0
+                                  :underwater-bars     0
+                                  :risk-audit          init-audit
+                                  :equity-curve        []
+                                  :drawdown-curve      []
+                                  :signals             []
+                                  :returns             []
+                                  :trades              []}
+                     final-st    (transduce (indicator-xf p)
+                                            (completing (step-bar sig-fn p plan fx-rate-fn))
                                             init
-                                            candles)]
-                 (r/ok {:kpis           (compute-kpis cap candles res)
-                        :equity-curve   (:equity-curve res)
-                        :drawdown-curve (:drawdown-curve res)
-                        :trades         (:trades res)
-                        :signals        (:signals res)
-                        :warnings       warnings}))
+                                            candles)
+                     [kpis attr] (compute-kpis-and-attribution cap candles final-st)
+                     audit       (:risk-audit final-st)
+                     warnings    (-> (m/series-warnings candle-series)
+                                     (r/merge-warnings (detect-data-anomalies candles))
+                                     (r/merge-warnings (build-risk-audit-warnings audit plan)))]
+                 (r/ok {:kpis             kpis
+                        :exit-attribution attr
+                        :risk-audit       audit
+                        :risk             (:risk p)
+                        :equity-curve     (:equity-curve final-st)
+                        :drawdown-curve   (:drawdown-curve final-st)
+                        :trades           (:trades final-st)
+                        :signals          (:signals final-st)
+                        :warnings         warnings}))
                (r/err :unknown-strategy :strategy
                       (str "Unknown strategy: " (:strategy p)))))))

@@ -29,6 +29,86 @@
 (def iso->epoch-sec       kt/iso->epoch-sec)
 (def iso-date?            kt/iso-date?)
 
+;; ---------- Pure Zero-JVM DST-Safe Exchange Session Calendar (O6) ----------
+
+(defn utc-minute-of-day
+  "Returns UTC minute of day [0..1439] for Unix epoch seconds `t-sec`."
+  [t-sec]
+  (let [sec (long (or t-sec 0))
+        rem (mod sec 86400)]
+    (quot (if (neg? rem) (+ rem 86400) rem) 60)))
+
+(defn- iso-date-weekday
+  "Returns 0=Sun..6=Sat for \"YYYY-MM-DD\" using 1970-01-01 = Thu (4)."
+  [iso-date-str]
+  (let [z (quot (long (iso->epoch-sec iso-date-str)) 86400)
+        w (mod (+ z 4) 7)]
+    (if (neg? w) (+ w 7) w)))
+
+(defn- pad2-int [n]
+  (let [x (long n)]
+    (if (< x 10) (str "0" x) (str x))))
+
+(defn- last-sunday-epoch
+  "Returns Unix epoch sec for last Sunday of `month` (31-day month) at `utc-hour`:00Z."
+  [year month utc-hour]
+  (let [mm  (pad2-int month)
+        w   (iso-date-weekday (str year "-" mm "-31"))
+        day (- 31 w)
+        t0  (double (iso->epoch-sec (str year "-" mm "-" (pad2-int day))))]
+    (+ t0 (* 3600.0 (double utc-hour)))))
+
+(defn- nth-sunday-epoch
+  "Returns Unix epoch sec for `n`-th Sunday (1-based) of `month` at `utc-hour`:00Z."
+  [year month n utc-hour]
+  (let [mm        (pad2-int month)
+        w1        (iso-date-weekday (str year "-" mm "-01"))
+        first-sun (if (zero? w1) 1 (- 8 w1))
+        day       (+ first-sun (* 7 (dec n)))
+        t0        (double (iso->epoch-sec (str year "-" mm "-" (pad2-int day))))]
+    (+ t0 (* 3600.0 (double utc-hour)))))
+
+(defn eu-uk-dst?
+  "True when `t-sec` falls in EU/UK Summer Time (last Sun Mar 01:00Z .. last Sun Oct 01:00Z)."
+  [t-sec]
+  (let [t    (double t-sec)
+        year (subs (epoch-sec->iso-date t) 0 4)
+        s0   (last-sunday-epoch year 3 1)
+        s1   (last-sunday-epoch year 10 1)]
+    (and (>= t s0) (< t s1))))
+
+(defn us-dst?
+  "True when `t-sec` falls in US Eastern DST (2nd Sun Mar 07:00Z .. 1st Sun Nov 06:00Z)."
+  [t-sec]
+  (let [t    (double t-sec)
+        year (subs (epoch-sec->iso-date t) 0 4)
+        s0   (nth-sunday-epoch year 3 2 7)
+        s1   (nth-sunday-epoch year 11 1 6)]
+    (and (>= t s0) (< t s1))))
+
+(def exchange-close-schedules
+  "Data-directed table of supported exchange regular close times in UTC minutes."
+  {:XLON {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XETR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XPAR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XAMS {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XMIL {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XMAD {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XSWX {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :IEX  {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :IEXG {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :XNAS {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :XNYS {:dst-fn us-dst?    :summer 1200 :winter 1260}})
+
+(defn exchange-close-utc-min
+  "Returns DST-adjusted regular close time in UTC minutes for `mic` on `t-sec`, or nil if unknown."
+  [mic t-sec]
+  (let [m-kw (if (keyword? mic)
+               (keyword (str/upper-case (name mic)))
+               (when (string? mic) (keyword (str/upper-case (str/trim mic)))))]
+    (when-let [{:keys [dst-fn summer winter]} (get exchange-close-schedules m-kw)]
+      (if (dst-fn t-sec) summer winter))))
+
 (defn- digit-char? [ch]
   (let [c (int ch)]
     (<= 48 c 57)))

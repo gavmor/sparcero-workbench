@@ -44,6 +44,10 @@
   (println "                      [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--format csv|jsonl] [--out <path>]")
   (println "  sparcero-cli backtest [--spec hypotheses/file.edn | --strategy sma --fast 6 --slow 18]")
   (println "                        [--range 1d|5d|30d|90d|all] [--currency EUR] [--fill-timing next-open|same-close]")
+  (println "                        [--stop-pct N | --stop-atr N | --trailing-atr N] [--stop-eval intraday|eod]")
+  (println "                        [--target-r N] [--risk-pct N] [--phantom-atr N] [--max-notional-pct N]")
+  (println "                        [--max-hold-bars N] [--eod-flat XETR|XLON|1000] [--atr-win 14]")
+  (println "                        [--ablate-stops | --n-bar-ladder 1,2,3,5,10]")
   (println "                        [--csv <path> | --jsonl <path> | --snapshot <path> | --data <path>]")
   (println "                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--include-curves]"))
 
@@ -519,25 +523,37 @@
 ;; ---------- backtest (O1 range/currency, O2 next-open/warnings, O3 --csv/--jsonl) ----------
 
 (defn- load-backtest-spec [opts]
-  (if-let [spec-path (:spec opts)]
-    (cache/read-edn-file spec-path)
-    (r/ok (exp/cli-flags->hypothesis
-           {:strategy     (:strategy opts)
-            :isin         (:isin opts)
-            :mic          (:mic opts)
-            :ticker       (:ticker opts)
-            :interval     (:interval opts)
-            :range        (:range opts)
-            :currency     (:currency opts)
-            :capital      (when-let [v (:capital opts)] (cpp/std.atof v))
-            :base-ccy     (or (:base opts) (:ccy opts))
-            :fee-bps      (when-let [v (:fee-bps opts)] (cpp/std.atof v))
-            :slippage-bps (when-let [v (:slippage-bps opts)] (cpp/std.atof v))
-            :fast         (when-let [v (:fast opts)] (cpp/std.atoi v))
-            :slow         (when-let [v (:slow opts)] (cpp/std.atoi v))
-            :z-band       (when-let [v (:z-band opts)] (cpp/std.atof v))
-            :fill-timing  (:fill-timing opts)
-            :fx-hedged?   (boolean (:fx-hedged opts))}))))
+  (let [base-r (if-let [spec-path (:spec opts)]
+                 (cache/read-edn-file spec-path)
+                 (r/ok (exp/cli-flags->hypothesis
+                        {:strategy         (:strategy opts)
+                         :isin             (:isin opts)
+                         :mic              (:mic opts)
+                         :ticker           (:ticker opts)
+                         :interval         (:interval opts)
+                         :range            (:range opts)
+                         :currency         (:currency opts)
+                         :capital          (when-let [v (:capital opts)] (cpp/std.atof v))
+                         :base-ccy         (or (:base opts) (:ccy opts))
+                         :fee-bps          (when-let [v (:fee-bps opts)] (cpp/std.atof v))
+                         :slippage-bps     (when-let [v (:slippage-bps opts)] (cpp/std.atof v))
+                         :fast             (when-let [v (:fast opts)] (cpp/std.atoi v))
+                         :slow             (when-let [v (:slow opts)] (cpp/std.atoi v))
+                         :z-band           (when-let [v (:z-band opts)] (cpp/std.atof v))
+                         :fill-timing      (:fill-timing opts)
+                         :fx-hedged?       (boolean (:fx-hedged opts))
+                         :stop-pct         (when-let [v (:stop-pct opts)] (cpp/std.atof v))
+                         :stop-atr         (when-let [v (:stop-atr opts)] (cpp/std.atof v))
+                         :trailing-atr     (when-let [v (:trailing-atr opts)] (cpp/std.atof v))
+                         :stop-eval        (:stop-eval opts)
+                         :target-r         (when-let [v (:target-r opts)] (cpp/std.atof v))
+                         :risk-pct         (when-let [v (:risk-pct opts)] (cpp/std.atof v))
+                         :phantom-atr      (when-let [v (:phantom-atr opts)] (cpp/std.atof v))
+                         :max-notional-pct (when-let [v (:max-notional-pct opts)] (cpp/std.atof v))
+                         :max-hold-bars    (when-let [v (:max-hold-bars opts)] (cpp/std.atoi v))
+                         :eod-flat         (:eod-flat opts)
+                         :atr-win          (when-let [v (:atr-win opts)] (cpp/std.atoi v))})))]
+    base-r))
 
 (defn- wrap-edn-candles [raw-candles]
   (if (m/candle-series? raw-candles)
@@ -619,46 +635,139 @@
                  :candles    (:data slot-res)
                  :fx-rate-fn (venue/fx-rate-fn-from-index fx-idx)}))))))
 
+(defn- fmt-opt-num [fmt-str v]
+  (if (and (some? v) (m/finite-num? v))
+    (format fmt-str (double v))
+    "N/A"))
+
 (defn- print-backtest-summary! [out-data]
   (print-warnings! (:warnings out-data) false)
   (let [runs (or (:runs out-data) [out-data])]
     (println (fmt/format-table
-              ["HYPOTHESIS" "PARAMS" "RETURN" "SHARPE" "MAX DD" "WIN %" "TRADES" "VERDICT"]
+              ["HYPOTHESIS" "PARAMS" "RETURN" "MAX DD" "MAR" "PF" "AVG R" "STREAK" "UW%" "SHARPE" "WIN %" "TRADES" "VERDICT"]
               (map (fn [{:keys [kpis verdict hypothesis]}]
                      [(:hypothesis/id hypothesis)
                       (pr-str (get-in hypothesis [:strategy :params]))
                       (format "{:+.2f}%" (double (:total-return-pct kpis)))
-                      (if-let [s (:sharpe kpis)] (format "{:.2f}" (double s)) "N/A")
                       (format "-{:.2f}%" (double (:max-drawdown-pct kpis)))
-                      (if-let [w (:win-rate-pct kpis)] (format "{:.1f}%" (double w)) "N/A")
+                      (fmt-opt-num "{:.2f}" (:mar kpis))
+                      (fmt-opt-num "{:.2f}" (:profit-factor kpis))
+                      (fmt-opt-num "{:+.2f}R" (:avg-r kpis))
+                      (str (long (or (:max-consec-losses kpis) 0)))
+                      (format "{:.0f}%" (double (or (:pct-bars-underwater kpis) 0.0)))
+                      (fmt-opt-num "{:.2f}" (:sharpe kpis))
+                      (fmt-opt-num "{:.1f}%" (:win-rate-pct kpis))
                       (str (:trade-count kpis))
                       (if (:passed? verdict) "PASS" (str "FAIL " (:failed-checks verdict)))])
                    runs)))))
 
+(defn- print-ablation-summary! [{:keys [stop-spec risk-frac rows verdict]}]
+  (println (str "Stop Ablation (1R=" (pr-str stop-spec)
+                "  risk=" (format "{:.2f}%" (* 100.0 (double risk-frac))) ")"))
+  (println (fmt/format-table
+            ["VARIANT" "RETURN" "MAX DD" "MAR" "TOTAL R" "AVG R" "UW%" "GAP STOPS" "CLOSED"]
+            (map (fn [{:keys [label total-return-pct max-drawdown-pct mar total-r avg-r
+                              pct-bars-underwater gap-through-stops closed-trade-count]}]
+                   [label
+                    (format "{:+.2f}%" (double (or total-return-pct 0.0)))
+                    (format "-{:.2f}%" (double (or max-drawdown-pct 0.0)))
+                    (fmt-opt-num "{:.2f}" mar)
+                    (fmt-opt-num "{:+.2f}R" total-r)
+                    (fmt-opt-num "{:+.2f}R" avg-r)
+                    (format "{:.0f}%" (double (or pct-bars-underwater 0.0)))
+                    (str (long (or gap-through-stops 0)))
+                    (str (long (or closed-trade-count 0)))])
+                 rows)))
+  (println (str "Verdict: " verdict)))
+
+(defn- parse-ladder-horizons [s]
+  (let [parts (remove str/blank? (map str/trim (str/split (str s) #",")))]
+    (if (empty? parts)
+      (r/err :invalid-ladder :n-bar-ladder "Expected comma-separated positive integers, e.g. 1,2,3,5,10")
+      (let [nums (mapv #(long (cpp/std.atoi %)) parts)]
+        (if (some #(<= % 0) nums)
+          (r/err :invalid-ladder :n-bar-ladder (str "All --n-bar-ladder horizons must be positive integers: " s))
+          (r/ok nums))))))
+
+(defn- print-ladder-summary! [{:keys [stop-spec rows]}]
+  (println (str "N-Bar Entry Edge Ladder (neutral Phantom 1R=" (pr-str stop-spec) ", no stops/targets)"))
+  (println (fmt/format-table
+            ["HOLD BARS" "CLOSED" "WIN %" "AVG R" "TOTAL R" "PF" "EXP(-10pt)" "RETURN" "MAX DD"]
+            (map (fn [{:keys [hold-bars closed-trade-count win-rate-pct avg-r total-r
+                              profit-factor expectancy-r-minus-10pt-win total-return-pct max-drawdown-pct]}]
+                   [(str hold-bars)
+                    (str (long (or closed-trade-count 0)))
+                    (fmt-opt-num "{:.1f}%" win-rate-pct)
+                    (fmt-opt-num "{:+.2f}R" avg-r)
+                    (fmt-opt-num "{:+.2f}R" total-r)
+                    (fmt-opt-num "{:.2f}" profit-factor)
+                    (fmt-opt-num "{:+.2f}R" expectancy-r-minus-10pt-win)
+                    (format "{:+.2f}%" (double (or total-return-pct 0.0)))
+                    (format "-{:.2f}%" (double (or max-drawdown-pct 0.0)))])
+                 rows))))
+
 (defn- cmd-backtest [opts token cache-dir]
-  (let [now-sec (tx/now-epoch-sec)
-        outcome (r/rbind (load-backtest-spec opts)
-                         (fn [spec]
-                           (r/rbind (resolve-backtest-data spec opts token cache-dir)
-                                    (fn [{:keys [provenance candles fx-rate-fn]}]
-                                      (exp/run-hypothesis
-                                       spec provenance candles fx-rate-fn
-                                       {:include-curves? (boolean (:include-curves opts))
-                                        :run-at          (long now-sec)
-                                        :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})))))]
-    (r/reither
-     print-error-and-exit!
-     (fn [result-edn]
-       (when-let [out-path (:out opts)]
-         (cache/write-edn-file! out-path result-edn))
-       (if (= "edn" (:format opts))
-         (println (pr-str result-edn))
-         (print-backtest-summary! result-edn))
-       (let [passed? (if (:runs result-edn)
-                       (:any-passed? result-edn)
-                       (get-in result-edn [:verdict :passed?]))]
-         (exit! (if passed? 0 1))))
-     outcome)))
+  (let [now-sec (tx/now-epoch-sec)]
+    (cond
+      (:ablate-stops opts)
+      (let [outcome (r/rbind (load-backtest-spec opts)
+                             (fn [spec]
+                               (r/rbind (resolve-backtest-data spec opts token cache-dir)
+                                        (fn [{:keys [candles fx-rate-fn]}]
+                                          (exp/ablate-stops spec candles fx-rate-fn)))))]
+        (r/reither
+         print-error-and-exit!
+         (fn [abl-edn]
+           (when-let [out-path (:out opts)]
+             (cache/write-edn-file! out-path abl-edn))
+           (if (= "edn" (:format opts))
+             (println (pr-str abl-edn))
+             (print-ablation-summary! abl-edn))
+           (exit! 0))
+         outcome))
+
+      (:n-bar-ladder opts)
+      (let [outcome (r/rbind (parse-ladder-horizons (:n-bar-ladder opts))
+                             (fn [horizons]
+                               (r/rbind (load-backtest-spec opts)
+                                        (fn [spec]
+                                          (r/rbind (resolve-backtest-data spec opts token cache-dir)
+                                                   (fn [{:keys [candles fx-rate-fn]}]
+                                                     (exp/n-bar-edge-ladder spec candles fx-rate-fn horizons)))))))]
+        (r/reither
+         print-error-and-exit!
+         (fn [lad-edn]
+           (when-let [out-path (:out opts)]
+             (cache/write-edn-file! out-path lad-edn))
+           (if (= "edn" (:format opts))
+             (println (pr-str lad-edn))
+             (print-ladder-summary! lad-edn))
+           (exit! 0))
+         outcome))
+
+      :else
+      (let [outcome (r/rbind (load-backtest-spec opts)
+                             (fn [spec]
+                               (r/rbind (resolve-backtest-data spec opts token cache-dir)
+                                        (fn [{:keys [provenance candles fx-rate-fn]}]
+                                          (exp/run-hypothesis
+                                           spec provenance candles fx-rate-fn
+                                           {:include-curves? (boolean (:include-curves opts))
+                                            :run-at          (long now-sec)
+                                            :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})))))]
+        (r/reither
+         print-error-and-exit!
+         (fn [result-edn]
+           (when-let [out-path (:out opts)]
+             (cache/write-edn-file! out-path result-edn))
+           (if (= "edn" (:format opts))
+             (println (pr-str result-edn))
+             (print-backtest-summary! result-edn))
+           (let [passed? (if (:runs result-edn)
+                           (:any-passed? result-edn)
+                           (get-in result-edn [:verdict :passed?]))]
+             (exit! (if passed? 0 1))))
+         outcome)))))
 
 ;; ---------- scenarios ----------
 
@@ -682,7 +791,7 @@
         :else         (exit! 1)))))
 
 (defn -main [& args]
-  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :gaps :help})
+  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :ablate-stops :gaps :help})
         token     (tx/getenv-str "SPARCERO_API_TOKEN")
         cache-dir (or (:cache-dir opts) "data/cache")]
     (cond

@@ -1,7 +1,8 @@
 # ADR 2026-12-26: Wave 3 (`O6`) — Focused EU/UK Backtest Risk Core
 
-- **Status:** Proposed (Ready for Implementation)
+- **Status:** Implemented (`feat/wave-3-o6-risk-core`)
 - **Date:** 2026-12-26
+- **Implementation Notes:** Realized with applicative `validate-risk`, data-directed pre-compiled `:risk` closures (`compile-risk-plan`), dataflow-causal `:prev-atr` Wilder ATR transducer (`running-atr-xf`), associative `trade-stats-monoid` (`fold-map` + `finalize-trade-metrics`), shared `run-sweep` HOF (`ablate-stops` with `stop->phantom` promotion + 1-slot `cached-ablate-stops`, `n-bar-edge-ladder`), deterministic LCG property tests (`backtest_laws_test.jank`), and zero-FFI Studio Risk Core (`ui_surfaces.jank` + `studio.jank`).
 - **Evidence Chain:**
   - [Podcast Acceptance & Gaps](../podcast-acceptance.md) · [`podcast-gaps.md`](../podcast-gaps.md) *(closes Gaps #4, #5, #6, #7, #9)*
   - [Solution Prioritization 2×2](../solution-prioritization.md) *(`O6` ranked #1 remaining backlog item, Complexity 6, zero new C++ FFI)*

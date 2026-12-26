@@ -1,0 +1,207 @@
+(ns sparcero.core.wave3-scenarios
+  "Wave 3 (O6: Focused EU/UK Backtest Risk Core) acceptance scenarios built on kit.scenarios.
+   Directly verifies docs/specs/wave-3-o6.feature and ADR 2026-12-26:
+   - Intraday vs EOD-close (next-open E6 consensus vs legacy same-close)
+   - Structural R:R target + conservative intra-bar tie-breaking + :ambiguous-hl-bars
+   - Trailing-ATR causal post-check ratchet
+   - Overnight gap-through-stop fill clamping + concentration warning
+   - Phantom-stop 1R sizing, notional cap, and applicative validation errors
+   - Timed max-hold-bars exit and DST-safe XETR/XLON summer & winter EOD flat-out
+   - Multi-day MAR / SQN / Profit Factor / -10pt Win% expectancy + nil-safe 0-trade KPIs
+   - Stop Ablation (E13) and N-Bar Entry Edge Ladder (E14) pure HOF analyzers
+   - All 6 algebraic laws verified via bt/check-o6-laws."
+  (:include "cmath")
+  (:require [sparcero.core.backtest :as bt]
+            [sparcero.core.experiment :as exp]
+            [sparcero.core.model :as m]
+            [sparcero.core.result :as r]))
+
+(defn- mk-bar [t o h l c & [mic ccy]]
+  {:t-sec (double t) :o (double o) :h (double h) :l (double l) :c (double c)
+   :v 10000.0 :currency (or ccy :EUR) :mic (or mic :XETR)})
+
+(defn- eod-breach-candles
+  "Bar 0 buys -> Bar 1 fills at o=100.0 (5% stop=95.0).
+   Bar 2 closes at 94.0 (<=95.0). Bar 3 opens at 92.5."
+  []
+  [(mk-bar 1797900000 100.0 101.0 99.0 100.0)
+   (mk-bar 1797986400 100.0 101.0 99.0 100.0)
+   (mk-bar 1798072800  99.0 100.0 93.5  94.0)
+   (mk-bar 1798159200  92.5  94.0 92.0  93.0)])
+
+(defn- trailing-atr-candles
+  "Bar 0 TR=2.0 -> Bar 1 fills at o=100.0 (initial 2xATR stop=96.0).
+   Bars 2..4 climb steadily with TR=2.0 (ATR stays 2.0) to c=108.0 -> stop ratchets to 104.0 (>100.0).
+   Bar 5 dips to l=102.0 -> triggers ratcheted stop at 104.0 with positive PnL."
+  []
+  [(mk-bar 1797900000 100.0 101.0  99.0 100.0)
+   (mk-bar 1797986400 100.0 101.0  99.0 100.0)
+   (mk-bar 1798072800 101.0 102.0 100.0 102.0)
+   (mk-bar 1798159200 102.5 104.0 102.0 104.0)
+   (mk-bar 1798245600 104.5 106.0 104.0 106.0)
+   (mk-bar 1798332000 106.5 108.0 106.0 108.0)
+   (mk-bar 1798418400 107.5 108.0 102.0 103.0)])
+
+(defn- summer-xetr-candles
+  "2026-07-15 (CEST = UTC+2): XETR closes at 15:30 UTC (minute 930).
+   2026-07-15 00:00 UTC = 1784073600."
+  []
+  (let [d0 1784073600]
+    [(mk-bar (+ d0 (* 540 60)) 100.0 101.0 99.5 100.0)  ;; 09:00 UTC (signal)
+     (mk-bar (+ d0 (* 600 60)) 100.0 101.0 99.5 100.5)  ;; 10:00 UTC (open fill)
+     (mk-bar (+ d0 (* 925 60)) 101.0 102.0 100.5 101.5) ;; 15:25 UTC (before 15:30 close)
+     (mk-bar (+ d0 (* 930 60)) 101.5 102.0 101.0 101.8) ;; 15:30 UTC (XETR CEST close -> :eod-flat)
+     (mk-bar (+ d0 (* 990 60)) 101.8 102.0 101.0 101.5)]))
+
+(defn- winter-xetr-candles
+  "2026-01-15 (CET = UTC+1): XETR closes at 16:30 UTC (minute 990, NOT 930).
+   2026-01-15 00:00 UTC = 1768435200."
+  []
+  (let [d0 1768435200]
+    [(mk-bar (+ d0 (* 540 60)) 100.0 101.0 99.5 100.0)  ;; 09:00 UTC (signal)
+     (mk-bar (+ d0 (* 600 60)) 100.0 101.0 99.5 100.5)  ;; 10:00 UTC (open fill)
+     (mk-bar (+ d0 (* 930 60)) 101.0 102.0 100.5 101.5) ;; 15:30 UTC (still open in winter!)
+     (mk-bar (+ d0 (* 990 60)) 101.5 102.5 101.0 102.2)])) ;; 16:30 UTC (XETR CET close -> :eod-flat)
+
+(defn- multi-day-oscillating-candles
+  "40-day daily oscillating series spanning > 1 month so CAGR and MAR are finite."
+  []
+  (vec (for [i (range 40)]
+         (let [t    (+ 1790000000 (* i 86400))
+               wave (* 8.0 (cpp/sin (* 0.45 (double i))))
+               trnd (* 0.35 (double i))
+               base (+ 100.0 trnd wave)]
+           (mk-bar t base (+ base 2.0) (- base 2.0) (+ base 0.5))))))
+
+(defn build-catalog [{exp-init :experiment}]
+  [{:name    "wave3/o6-eod-close-stop-honors-next-open-vs-same-close"
+    :source  "ADR 2026-12-26 E6 (5-0 consensus): :eod-close queues :eod-stop-open under :next-open, fills close under :same-close"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (eod-breach-candles)}
+              {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+              {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open
+                                                :risk {:atr-win 2 :eval-mode :eod-close
+                                                       :stop [:pct 0.05] :target [:none]
+                                                       :sizing [:fixed-pct 1.0]
+                                                       :exit {:max-hold-bars nil :eod-flat [:none]}}}}
+              {:type :exp/run}
+              {:type :exp/set-execution :patch {:fill-timing :same-close}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [next-sell (first (filter #(= :sell (:side %)) (get-in s [:prev-result :trades])))
+                     same-sell (first (filter #(= :sell (:side %)) (get-in s [:last-result :trades])))]
+                 (and (= :eod-stop-open (:exit-reason next-sell))
+                      (< (cpp/fabs (- 92.5 (double (:price next-sell)))) 1e-4)
+                      (= :eod-stop-close (:exit-reason same-sell))
+                      (< (cpp/fabs (- 94.0 (double (:price same-sell)))) 1e-4))))}
+
+   {:name    "wave3/o6-trailing-atr-post-check-ratchet"
+    :source  "ADR 2026-12-26 Section 2.3: trailing-ATR ratchets strictly AFTER Phase 2 exit check"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (trailing-atr-candles)}
+              {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+              {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open
+                                                :risk {:atr-win 2 :eval-mode :intraday-hl
+                                                       :stop [:trailing-atr 2.0] :target [:none]
+                                                       :sizing [:fixed-pct 1.0]
+                                                       :exit {:max-hold-bars nil :eod-flat [:none]}}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [sell (first (filter #(= :sell (:side %)) (get-in s [:last-result :trades])))]
+                 (and (some? sell)
+                      (= :stop (:exit-reason sell))
+                      ;; Ratcheted stop is above initial 96.0 (filled above 100.0 -> profitable stop!)
+                      (> (double (:price sell)) 100.0)
+                      (pos? (double (:pnl sell))))))}
+
+   {:name    "wave3/o6-dst-safe-xetr-summer-and-winter-eod-flat"
+    :source  "ADR 2026-12-26 E7: [:exchange-close :XETR] flattens at 15:30 UTC in CEST (July) and 16:30 UTC in CET (Jan)"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (summer-xetr-candles)}
+              {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+              {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open
+                                                :risk {:atr-win 2 :eval-mode :intraday-hl
+                                                       :stop [:none] :target [:none]
+                                                       :sizing [:fixed-pct 1.0]
+                                                       :exit {:max-hold-bars nil
+                                                              :eod-flat [:exchange-close :XETR]}}}}
+              {:type :exp/run}
+              {:type :exp/set-candles :candles (winter-xetr-candles)}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [sum-sell (first (filter #(= :sell (:side %)) (get-in s [:prev-result :trades])))
+                     win-sell (first (filter #(= :sell (:side %)) (get-in s [:last-result :trades])))]
+                 (and (= :eod-flat (:exit-reason sum-sell))
+                      (= 930 (m/utc-minute-of-day (:t-sec sum-sell)))
+                      (= :eod-flat (:exit-reason win-sell))
+                      (= 990 (m/utc-minute-of-day (:t-sec win-sell))))))}
+
+   {:name    "wave3/o6-applicative-risk-validation-accumulates-errors"
+    :source  "ADR 2026-12-26 Section 2.1: validate-risk rejects bad combos and accumulates all independent errors"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (eod-breach-candles)}
+              {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
+              {:type :exp/set-execution :patch {:risk {:atr-win 1
+                                                       :eval-mode :bogus
+                                                       :stop [:none]
+                                                       :target [:r-mult 2.0]
+                                                       :sizing [:risk-r 0.5 {:max-notional-pct 2.0}]
+                                                       :exit {:max-hold-bars 0 :eod-flat [:none]}}}}
+              {:cmd {:type :exp/run}
+               :expect-invalid? true}]
+    :expect  (fn [_s]
+               (let [v (bt/validate-risk {:atr-win 1 :eval-mode :bogus :stop [:none]
+                                          :target [:r-mult 2.0]
+                                          :sizing [:risk-r 0.5 {:max-notional-pct 2.0}]
+                                          :exit {:max-hold-bars 0 :eod-flat [:none]}})]
+                 (and (r/err? v)
+                      (>= (count (get-in v [1 :errors])) 5))))}
+
+   {:name    "wave3/o6-overnight-gap-concentration-warning"
+    :source  "ADR 2026-12-26 E8: >20% max-notional-pct without EOD flat emits :overnight-gap-concentration warning"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (multi-day-oscillating-candles)}
+              {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 3 :slow-win 7}}}
+              {:type :exp/set-execution :patch {:fee-bps 5.0 :slippage-bps 2.0 :fill-timing :next-open
+                                                :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                       :stop [:atr 2.0] :target [:r-mult 2.0]
+                                                       :sizing [:risk-r 0.01 {:max-notional-pct 0.50}]
+                                                       :exit {:max-hold-bars nil :eod-flat [:none]}}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [res  (:last-result s)
+                     kpis (:kpis res)]
+                 (and (some #(= :overnight-gap-concentration (:code %)) (:warnings res))
+                      (< (cpp/fabs (- 25.0 (double (get-in res [:risk-audit :gap-50-equity-hit-pct])))) 1e-4)
+                      (m/finite-num? (:cagr-pct kpis))
+                      (m/finite-num? (:mar kpis))
+                      (:ok? (bt/check-o6-laws res (get-in res [:hypothesis :execution]))))))}
+
+   {:name    "wave3/o6-stop-ablation-and-n-bar-edge-ladder"
+    :source  "ADR 2026-12-26 E13 & E14: pure HOF ablate-stops & n-bar-edge-ladder analyzers"
+    :context :experiment
+    :init    exp-init
+    :cmds    [{:type :exp/set-candles :candles (multi-day-oscillating-candles)}
+              {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 3 :slow-win 7}}}
+              {:type :exp/set-execution :patch {:fee-bps 5.0 :slippage-bps 2.0 :fill-timing :next-open
+                                                :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                       :stop [:atr 2.0] :target [:r-mult 2.0]
+                                                       :sizing [:risk-r 0.01 {:max-notional-pct 0.25}]
+                                                       :exit {:max-hold-bars nil :eod-flat [:none]}}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [cs    (:candles s)
+                     spec  (:spec s)
+                     fx-fn (constantly 1.0)
+                     abl   (exp/ablate-stops spec cs fx-fn)
+                     lad   (exp/n-bar-edge-ladder spec cs fx-fn [1 2 3 5 10])]
+                 (and (r/ok? abl)
+                      (= [:phantom :eod-stop :intraday-stop] (mapv :variant (:rows (second abl))))
+                      (string? (:verdict (second abl)))
+                      (r/ok? lad)
+                      (= [1 2 3 5 10] (mapv :hold-bars (:rows (second lad)))))))}])

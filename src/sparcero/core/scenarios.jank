@@ -17,7 +17,8 @@
             [sparcero.core.transport-sm :as sm]
             [sparcero.core.venue :as venue]
             [sparcero.core.wave1-scenarios :as wave1]
-            [sparcero.core.wave2-scenarios :as wave2]))
+            [sparcero.core.wave2-scenarios :as wave2]
+            [sparcero.core.wave3-scenarios :as wave3]))
 
 ;; ---------- Shared Environment ----------
 
@@ -924,8 +925,11 @@
   (wave2/build-catalog {:ingest    ingest-init
                         :transport transport-init}))
 
+(def wave3-catalog
+  (wave3/build-catalog {:experiment experiment-init}))
+
 (def catalog
-  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog)))
+  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog)))
 
 ;; ---------- Runners ----------
 

@@ -178,6 +178,27 @@
   (click! ctx "Use Live Data")
   (step! ctx 3))
 
+(defn toggle-risk-core!
+  "Toggles the collapsible Risk Core (O6) drawer in Backtest."
+  [ctx]
+  (click! ctx "Risk Core")
+  (step! ctx 2))
+
+(defn select-risk-stop!
+  "Selects the active stop-loss kind ('None', 'Fixed %', 'ATR', 'Trailing ATR')."
+  [ctx stop-kind]
+  (select-combo! ctx "Stop" stop-kind 3))
+
+(defn select-risk-sizing!
+  "Selects the position sizing mode ('Fixed %', 'Risk % (1R)')."
+  [ctx sizing-kind]
+  (select-combo! ctx "Sizing" sizing-kind 3))
+
+(defn select-lower-view!
+  "Switches the Backtest lower analysis view ('Drawdown', 'Exit Audit', 'Trade Log', 'Stop Ablation')."
+  [ctx view-label]
+  (select-combo! ctx "Lower View" view-label 3))
+
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
   [_ctx path]

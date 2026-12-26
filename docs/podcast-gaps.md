@@ -26,33 +26,29 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** E103 (`36:47`, `40:27`) — **P1 (Build 2)**.
 - **Scenario:** `pod/lyop-e103-excursion-timestamps-ordering`
 
-### Gap 4 — Stop-loss & profit-target orders (intraday touch vs. EOD-close eval)
+### Gap 4 — Stop-loss & profit-target orders (intraday touch vs. EOD-close eval) — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`07:47–10:35`, `22:35–25:42`) & E74 (`35:33`); *Better System Trader* Ep. 037 (Cesar Alvarez): comparing no-stop baseline (164R) vs. 10% intraday stop (609R) vs. 2.5 ATR EOD-close stop (776R, +30% over intraday) vs. trailing ATR (~200–250R) vs. max-loss + 4:1–5:1 target (626R).
-- **Current state:** [`step-bar`](../src/sparcero/core/backtest.jank) supports only `:buy`/`:sell`/`:hold` from `signal-fn`; no stop-loss (`:pct`, `:atr`, `:trailing-atr`), profit-target, or `:stop-eval` (`:intraday` vs. `:eod-close`) order mechanics exist.
-- **Proposed change:** Extend `:execution` with `:stop` (`{:kind :pct|:atr|:trailing-atr :value ... :eval :intraday|:eod-close}`) and `:target` (`{:kind :r-mult|:atr|:pct :value ...}`). Handle intra-bar `:l`/`:h` stop/target triggers cleanly with conservative tie-breaking.
-- **Recurrence / Priority:** Recurring in E103, E74, E52, Ep. 037, Ep. 003 — **P0 (Build 1)**.
-- **Scenario:** `pod/bst-ep037-stop-types-intraday-vs-eod`
+- **Resolution:** [`sparcero.core.backtest`](../src/sparcero/core/backtest.jank) now supports canonical tagged `:risk` (`:stop [:none | :pct p | :atr k | :trailing-atr k]`, `:target [:none | :r-mult k]`, `:eval-mode :intraday-hl | :eod-close`) with pre-compiled data-directed dispatch tables, conservative stop-first tie-breaking (`:ambiguous-hl-bars`), post-check causal trailing-ATR ratchet, and `E6` `:eod-close` honoring `:fill-timing` (`:eod-stop-open` at `open[t+1]` under `:next-open`).
+- **Recurrence / Priority:** Recurring in E103, E74, E52, Ep. 037, Ep. 003 — **P0 (Closed in Wave 3)**.
+- **Scenario:** `pod/bst-ep037-stop-types-intraday-vs-eod` (now `:representable`)
 
-### Gap 5 — Overnight gap-through-stop fills at opening print
+### Gap 5 — Overnight gap-through-stop fills at opening print — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Better System Trader* Ep. 003 & Ep. 130 (Cesar Alvarez): *"a stock that opens down 50 percent is already past any stop you could have set"* — stops must fill at the gap opening price (`:o`), never at the intended stop level; *Line Your Own Pockets* E52 (`09:28`, `12:10`): Michael contrasts overnight gap risk against bounded intraday stop risk.
-- **Current state:** No stop execution or gap-open fill clamping exists in [`step-bar`](../src/sparcero/core/backtest.jank).
-- **Proposed change:** When an active stop price is breached at the bar open (`(<= (:o bar) stop-px)` for longs), fill at `(apply-bps (:o bar) slippage-bps :sell)` and tag `:exit-reason :gap-stop`.
-- **Recurrence / Priority:** E52, Ep. 003, Ep. 130 — **P0 (Build 1)**.
-- **Scenario:** `pod/bst-ep003-overnight-gap-through-stop`
+- **Resolution:** [`eval-intraday-hl`](../src/sparcero/core/backtest.jank) checks `open[t] <= stop-px` first, clamps fills to `(apply-bps (:o bar) slippage-bps :sell)`, tags `:exit-reason :gap-stop`, records `:gap-slip-r` & `:extra-gap-loss`, and emits `:gap-through-stops` + `:overnight-gap-concentration` diagnostics onto the monoidal `:warnings` channel.
+- **Recurrence / Priority:** E52, Ep. 003, Ep. 130 — **P0 (Closed in Wave 3)**.
+- **Scenario:** `pod/bst-ep003-overnight-gap-through-stop` (now `:representable`)
 
-### Gap 6 — Decoupled risk-based sizing & "phantom-stop" volatility normalization
+### Gap 6 — Decoupled risk-based sizing & "phantom-stop" volatility normalization — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`10:54–16:33`): Michael & Dave discuss risking a fixed dollar/`R` amount per trade (`qty = risk / stop-dist`), and Dave describes a dedicated research mode: *"it sizes the position based on the stop, but then doesn't actually enforce the stop as it plays out"* so cheap volatile stocks don't skew naked no-stop tests; E52 (`10:18–11:13`): distinguishing "dollars at risk" from "money at work".
-- **Current state:** [`step-bar`](../src/sparcero/core/backtest.jank) only sizes by flat `(* cash position-pct)` — ignoring `:sizing-mode`, `:risk-pct`, `:stop-atr`, or `:enforce-stop?`.
-- **Proposed change:** Add `:sizing` to `:execution` supporting `:pct-cash`, `:fixed-risk-r` (`risk_budget / stop_dist`), and `:enforce-stop? false` (phantom-stop mode for naked signal/MAE studies).
-- **Recurrence / Priority:** E103, E52, Ep. 037 — **P0 (Build 1)**.
-- **Scenario:** `pod/lyop-e103-phantom-stop-volatility-sizing`
+- **Resolution:** [`sizing-builders`](../src/sparcero/core/backtest.jank) implements `[:risk-r frac {:phantom [:atr k | :pct p] :max-notional-pct cap}]` using strictly causal `prev-atr` (bar `t-1`'s Wilder ATR) and notional clamping (Law 5), paired with `ablate-stops` (`E13`) promoting active stops into `:phantom` for identical 1R geometry.
+- **Recurrence / Priority:** E103, E52, Ep. 037 — **P0 (Closed in Wave 3)**.
+- **Scenario:** `pod/lyop-e103-phantom-stop-volatility-sizing` (now `:representable`)
 
-### Gap 7 — Timed exit & intraday EOD flat-out
+### Gap 7 — Timed exit & intraday EOD flat-out — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`01:46`, `06:33`, `14:47`): naked signal smoke tests require an entry plus a timed exit (end-of-day close or `+N` bars); E52 (`09:28–09:59`): day traders flatten before close to eliminate overnight margin/gap risk; *Better System Trader* Ep. 012 (Ernest Chan).
-- **Current state:** [`step-bar`](../src/sparcero/core/backtest.jank) has no bar-count timed exit (`:max-hold-bars`) and no session-boundary EOD flat-out (`:eod-flat?`), so open positions carry indefinitely across days.
-- **Proposed change:** Add `:max-hold-bars` and `:eod-flat?` (detecting UTC date rollover or configurable session close minute) to `:execution`, emitting `:exit-reason :time-exit` / `:eod-flat`.
-- **Recurrence / Priority:** E103, E52, E111, Ep. 012 — **P0 (Build 1)**.
-- **Scenario:** `pod/lyop-e103-naked-signal-timed-eod-exit`
+- **Resolution:** [`phase-3-timed-exit`](../src/sparcero/core/backtest.jank) enforces `:max-hold-bars` (`:time-exit`) and DST-safe `[:exchange-close :XETR|:XLON|...]` / `[:utc-min m]` (`:eod-flat`) powered by zero-JVM Hinnant DST rules in [`sparcero.core.model`](../src/sparcero/core/model.jank).
+- **Recurrence / Priority:** E103, E52, E111, Ep. 012 — **P0 (Closed in Wave 3)**.
+- **Scenario:** `pod/lyop-e103-naked-signal-timed-eod-exit` (now `:representable`)
 
 ### Gap 8 — Single-pass MAE stop-sweep report ("4-chart shortcut")
 - **Evidence:** *Line Your Own Pockets* E103 (`22:35–24:53`): Dave's cruncher runs ONE naked backtest and sweeps simulated stop thresholds over trade `MAE` to plot Total Profit, % Stopped Out, and Win Rate vs. stop distance — avoiding 25 separate backtests while flagging ultra-tight stops (`24:53–25:42` Michael's 5¢ slippage warning).
@@ -61,12 +57,11 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** E103 (`07:02`, `22:35`) — **P1 (Build 2)**.
 - **Scenario:** `pod/lyop-e103-mae-stop-sweep-shortcut`
 
-### Gap 9 — Risk-adjusted & psychological KPIs (MAR, Profit Factor, Van Tharp R, Loss Streak, Time Underwater)
+### Gap 9 — Risk-adjusted & psychological KPIs (MAR, Profit Factor, Van Tharp R, Loss Streak, Time Underwater) — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`26:55` Michael: MAR = `CAGR / Max DD`; `39:16–40:16` Michael: **time underwater / drawdown duration**); *Better System Trader* Ep. 037 (Alvarez: `Total R`, `Avg R`, expectancy), Ep. 060 (Pardo: payoff ratio over win rate), Davey (*6 Ways*: max consecutive losing trades).
-- **Current state:** [`compute-kpis`](../src/sparcero/core/backtest.jank) computes only `{:total-return-pct :cagr-pct :sharpe :max-drawdown-pct :win-rate-pct :trade-count}`. No `:mar`, `:profit-factor`, `:avg-r`, `:total-r`, `:max-consec-losses`, or `:max-dd-bars`.
-- **Proposed change:** Extend `compute-kpis` and `evaluate-acceptance` + Studio KPI strip with all 6 metrics (all nil-safe for 0-trade runs).
-- **Recurrence / Priority:** Recurring in E103, E52, Ep. 037, Ep. 060, Davey — **P0 (Build 1)**.
-- **Scenario:** `pod/lyop-e103-mar-r-multiples-and-time-underwater`
+- **Resolution:** [`trade-stats-monoid`](../src/sparcero/core/backtest.jank) + `finalize-trade-metrics` fuse `:mar`, `:profit-factor`, `:total-r`, `:avg-r`, `:sqn`, `:avg-win-loss-ratio`, `:expectancy-r-minus-10pt-win`, associative `:max-consec-losses`, `:max-dd-bars`, `:max-dd-days`, `:pct-bars-underwater`, and `:exit-attribution` in one `fold-map` pass (nil-safe on 0-trade runs, Law 6), surfaced in CLI summaries and Studio's 2-row survival KPI strip (`project-survival-kpi-rows`).
+- **Recurrence / Priority:** Recurring in E103, E52, Ep. 037, Ep. 060, Davey — **P0 (Closed in Wave 3)**.
+- **Scenario:** `pod/lyop-e103-mar-r-multiples-and-time-underwater` (now `:representable`)
 
 ### Gap 10 — Opening Range Breakout (ORB) primitives: cross-day gap & time-of-day fields
 - **Evidence:** *Line Your Own Pockets* E74 (`34:34–37:03`): Michael explicitly rejects toy moving-average crossovers as a starter strategy and chooses **Opening Range Breakout (ORB)** because it forces the engine to expose: (1) prior day's close / gap %, (2) time of day, (3) relative volume, and (4) stop/target.
