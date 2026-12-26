@@ -2,6 +2,7 @@
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
             [kit.diag :as diag]
+            [kit.ui-components :as ui]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
             [sparcero.core.export :as export]
@@ -15,7 +16,6 @@
             [sparcero.core.ui-surfaces :as surf]
             [sparcero.core.venue :as venue]
             [sparcero.shell.cache :as cache]
-            [sparcero.shell.components :as ui]
             [sparcero.shell.transport :as tx])
   (:refer-global :rename {ui.set_palette            set-palette!
                           ui.elapsed_seconds        elapsed-seconds
@@ -81,7 +81,7 @@
 ;; Sparcero Market Data Workbench — ImGui + ImPlot + toggleable imnodes Studio.
 ;; Architectural invariants:
 ;; - All tabs and interactive controls project through `sparcero.core.ui-surfaces`
-;;   (`kit.ui-facade` smart constructors) and render via `sparcero.shell.components`.
+;;   (`kit.ui-facade` smart constructors) and render via `kit.ui-components` (zero `.ui-facade-allow`).
 ;; - Non-blocking per-frame net polling via transport/tick! (never blocks 60fps).
 ;; - Reactive `add-watch` observer uploads ImPlot buffers ONLY when data/params change.
 ;; - Shared `api/range-presets` drives the multi-day MiFID II range picker (1d..all).
